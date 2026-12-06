@@ -1,0 +1,784 @@
+(() => {
+  'use strict';
+
+  const STORAGE_PRESETS_KEY = 'gbb_custom_presets_v1';
+  const STORAGE_SETTINGS_KEY = 'gbb_settings_v1';
+  const POLL_MS = 700;
+  const TIMEOUT_MS = 10 * 60 * 1000;
+  const IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+
+  const STATE = {
+    sources: [], // [{ id, label, files: [{ file, baseName, folderName }] }]
+    outputDirHandle: null,
+    presets: [],
+    activePresetId: '',
+    queue: [],
+    running: false,
+    paused: false,
+    stopRequested: false,
+    ui: null,
+  };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const naturalCompare = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+
+  function sanitizeFilename(name) {
+    return String(name || 'output')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim() || 'output';
+  }
+
+  function stripExt(filename) {
+    return String(filename || '').replace(/\.[^.]+$/, '');
+  }
+
+  // ---------- Storage (Presets & Settings) ----------
+  async function loadPresetsAndSettings() {
+    const res = await chrome.storage.local.get([STORAGE_PRESETS_KEY, STORAGE_SETTINGS_KEY]);
+    const savedPresets = Array.isArray(res[STORAGE_PRESETS_KEY]) && res[STORAGE_PRESETS_KEY].length
+      ? res[STORAGE_PRESETS_KEY]
+      : window.GBB_DEFAULT_PRESETS;
+    STATE.presets = savedPresets.map((p) => ({ ...p, prompts: [...p.prompts] }));
+    const settings = res[STORAGE_SETTINGS_KEY] || {};
+    STATE.activePresetId = settings.activePresetId || STATE.presets[0]?.id || '';
+    return settings;
+  }
+
+  async function savePresets() {
+    await chrome.storage.local.set({ [STORAGE_PRESETS_KEY]: STATE.presets });
+  }
+
+  async function saveSettings(patch) {
+    const cur = (await chrome.storage.local.get([STORAGE_SETTINGS_KEY]))[STORAGE_SETTINGS_KEY] || {};
+    await chrome.storage.local.set({ [STORAGE_SETTINGS_KEY]: { ...cur, ...patch } });
+  }
+
+  // ---------- Folder / File Reading ----------
+  async function collectImagesFromDir(dirHandle, folderLabel) {
+    const found = [];
+    async function walk(handle, prefix) {
+      for await (const entry of handle.values()) {
+        if (entry.kind === 'file' && IMAGE_EXT_RE.test(entry.name)) {
+          const file = await entry.getFile();
+          found.push({
+            file,
+            baseName: stripExt(entry.name),
+            folderName: prefix || folderLabel,
+          });
+        } else if (entry.kind === 'directory') {
+          await walk(entry, entry.name);
+        }
+      }
+    }
+    await walk(dirHandle, folderLabel);
+    found.sort((a, b) => naturalCompare(a.file.name, b.file.name));
+    return found;
+  }
+
+  async function addInputFolder() {
+    if (!window.showDirectoryPicker) {
+      setStatus('当前浏览器不支持 showDirectoryPicker，请使用最新版 Chrome', 'error');
+      return;
+    }
+    try {
+      const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+      const items = await collectImagesFromDir(dirHandle, dirHandle.name);
+      if (!items.length) {
+        setStatus(`文件夹「${dirHandle.name}」中没有找到图片`, 'warn');
+        return;
+      }
+      STATE.sources.push({
+        id: `dir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label: `📁 ${dirHandle.name}`,
+        files: items,
+      });
+      renderSources();
+      setStatus(`已添加文件夹「${dirHandle.name}」（${items.length} 张图）`, 'ok');
+    } catch (err) {
+      if (err && err.name !== 'AbortError') {
+        setStatus(`读取文件夹失败: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function addLooseFiles(fileList) {
+    const imgs = Array.from(fileList || []).filter((f) => IMAGE_EXT_RE.test(f.name));
+    if (!imgs.length) return;
+    imgs.sort((a, b) => naturalCompare(a.name, b.name));
+    STATE.sources.push({
+      id: `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label: `🖼️ 散选图片`,
+      files: imgs.map((file) => ({ file, baseName: stripExt(file.name), folderName: 'selected' })),
+    });
+    renderSources();
+    setStatus(`已添加 ${imgs.length} 张图片`, 'ok');
+  }
+
+  async function pickOutputFolder() {
+    if (!window.showDirectoryPicker) {
+      setStatus('当前浏览器不支持 showDirectoryPicker', 'error');
+      return;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      STATE.outputDirHandle = handle;
+      STATE.ui.outDirLabel.textContent = `📂 ${handle.name}`;
+      setStatus(`输出目录已锁定：${handle.name}`, 'ok');
+    } catch (err) {
+      if (err && err.name !== 'AbortError') {
+        setStatus(`选择输出目录失败: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  async function fileExistsInOutputDir(filename) {
+    if (!STATE.outputDirHandle) return false;
+    try {
+      await STATE.outputDirHandle.getFileHandle(filename, { create: false });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function writeBlobToOutputDir(filename, blob) {
+    if (!STATE.outputDirHandle) throw new Error('尚未选择输出文件夹');
+    const fileHandle = await STATE.outputDirHandle.getFileHandle(filename, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+  }
+
+  // ---------- Image Fetch + Exact 3:2 Canvas PNG Conversion ----------
+  async function fetchImageBlob(url) {
+    const resp = await chrome.runtime.sendMessage({ type: 'FETCH_IMAGE_BASE64', url });
+    if (resp && resp.ok && resp.base64) {
+      const bin = atob(resp.base64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: resp.mimeType || 'image/png' });
+    }
+    // Fallback direct fetch (e.g., blob: or data: URLs)
+    const direct = await fetch(url);
+    if (!direct.ok) throw new Error(resp?.error || `HTTP ${direct.status}`);
+    return await direct.blob();
+  }
+
+  async function convertBlobToExact3x2Png(blob) {
+    const bitmap = await createImageBitmap(blob);
+    const w = bitmap.width;
+    const h = bitmap.height;
+    const targetW = Math.round(h * 1.5);
+    const canvas = document.createElement('canvas');
+
+    if (Math.abs(w - targetW) <= 24) {
+      // Pad with edge pixel color if slightly narrower, or minimal center-crop if slightly wider
+      canvas.width = targetW;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (w < targetW) {
+        const pl = Math.floor((targetW - w) / 2);
+        const pr = targetW - w - pl;
+        ctx.drawImage(bitmap, 0, 0);
+        // Replicate left/right 1px edge strips cleanly
+        ctx.drawImage(bitmap, 0, 0, 1, h, 0, 0, pl, h);
+        ctx.drawImage(bitmap, w - 1, 0, 1, h, pl + w, 0, pr, h);
+      } else {
+        const cl = Math.floor((w - targetW) / 2);
+        ctx.drawImage(bitmap, cl, 0, targetW, h, 0, 0, targetW, h);
+      }
+    } else {
+      // Center-crop to exact 3:2 without stretching
+      const srcRatio = w / h;
+      let sx = 0, sy = 0, sw = w, sh = h;
+      if (srcRatio > 1.5) {
+        sw = Math.round(h * 1.5);
+        sx = Math.floor((w - sw) / 2);
+      } else {
+        sh = Math.round(w / 1.5);
+        sy = Math.floor((h - sh) / 2);
+      }
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+    }
+
+    bitmap.close();
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((outBlob) => {
+        if (outBlob) resolve(outBlob);
+        else reject(new Error('Canvas PNG export failed'));
+      }, 'image/png');
+    });
+  }
+
+  // ---------- Gemini Web DOM Automation ----------
+  function visible(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function insidePanel(el) {
+    return !!(STATE.ui && STATE.ui.panel && STATE.ui.panel.contains(el));
+  }
+
+  function findComposer() {
+    const selectors = ['textarea', '[contenteditable="true"]', '[role="textbox"]'];
+    const nodes = selectors
+      .flatMap((s) => Array.from(document.querySelectorAll(s)))
+      .filter((n) => visible(n) && !insidePanel(n));
+    if (!nodes.length) return null;
+    nodes.sort((a, b) => Math.abs(window.innerHeight - a.getBoundingClientRect().bottom) - Math.abs(window.innerHeight - b.getBoundingClientRect().bottom));
+    return nodes[0];
+  }
+
+  function setComposerText(text) {
+    const el = findComposer();
+    if (!el) throw new Error('未找到 Gemini 输入框');
+    el.focus();
+    if ('value' in el) {
+      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+      if (desc && typeof desc.set === 'function') desc.set.call(el, text);
+      else el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    el.textContent = text;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  }
+
+  function findFileInput() {
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((i) => !insidePanel(i));
+    if (!inputs.length) return null;
+    return inputs.find((i) => (i.getAttribute('accept') || '').toLowerCase().includes('image')) || inputs[0];
+  }
+
+  function findAttachmentPreviews() {
+    return Array.from(document.querySelectorAll('img')).filter((img) => {
+      if (!visible(img) || insidePanel(img)) return false;
+      const r = img.getBoundingClientRect();
+      return r.width >= 24 && r.height >= 24 && r.width <= 240 && r.height <= 240 && r.bottom >= window.innerHeight * 0.45 && !!(img.currentSrc || img.src);
+    });
+  }
+
+  async function attachSingleFile(file) {
+    let input = findFileInput();
+    if (!input) {
+      const attachBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+        const lbl = [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ');
+        return visible(b) && !insidePanel(b) && /(附件|添加|上传|attach|upload|\+)/i.test(lbl);
+      });
+      if (attachBtn) {
+        attachBtn.click();
+        await sleep(350);
+        input = findFileInput();
+      }
+    }
+
+    const dt = new DataTransfer();
+    dt.items.add(file);
+
+    if (input) {
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      const composer = findComposer();
+      if (!composer) throw new Error('未找到上传入口');
+      composer.focus();
+      let ev;
+      try {
+        ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      } catch {
+        ev = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'clipboardData', { value: dt });
+      }
+      composer.dispatchEvent(ev);
+    }
+
+    // Wait for upload preview thumbnail
+    const start = Date.now();
+    while (Date.now() - start < 12000) {
+      const previews = findAttachmentPreviews().filter((i) => i.naturalWidth > 0);
+      if (previews.length >= 1) {
+        await sleep(700);
+        return;
+      }
+      await sleep(250);
+    }
+    await sleep(1000);
+  }
+
+  function findSendButton() {
+    const buttons = Array.from(document.querySelectorAll('button')).filter((b) => visible(b) && !insidePanel(b));
+    const re = /(发送|send|submit|run|生成|提交)/i;
+    const direct = buttons.find((b) => re.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')));
+    if (direct) return direct;
+    const comp = findComposer();
+    if (!comp) return null;
+    const cr = comp.getBoundingClientRect();
+    buttons.sort((a, b) => {
+      const ar = a.getBoundingClientRect();
+      const br = b.getBoundingClientRect();
+      return (Math.abs(ar.left - cr.right) + Math.abs(ar.top - cr.bottom)) - (Math.abs(br.left - cr.right) + Math.abs(br.top - cr.bottom));
+    });
+    return buttons[0] || null;
+  }
+
+  function isGeminiBusy() {
+    const buttons = Array.from(document.querySelectorAll('button')).filter((b) => visible(b) && !insidePanel(b));
+    const re = /(停止|stop|取消|cancel|中断|终止|生成中|正在生成)/i;
+    return buttons.some((b) => re.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')));
+  }
+
+  function getGeneratedImages() {
+    return Array.from(document.querySelectorAll('img')).filter((img) => {
+      if (!visible(img) || insidePanel(img)) return false;
+      const r = img.getBoundingClientRect();
+      return r.width >= 140 && r.height >= 140 && (img.currentSrc || img.src);
+    });
+  }
+
+  function snapshotImages() {
+    return new Set(getGeneratedImages().map((i) => i.currentSrc || i.src));
+  }
+
+  function newImagesSince(beforeSet) {
+    return getGeneratedImages()
+      .map((i) => i.currentSrc || i.src)
+      .filter((src) => !beforeSet.has(src));
+  }
+
+  async function waitForReplyImages(beforeSet) {
+    const start = Date.now();
+    let sawBusy = false;
+    let lastFoundAt = 0;
+
+    while (Date.now() - start < TIMEOUT_MS) {
+      if (STATE.stopRequested) throw new Error('任务已手动停止');
+      const busy = isGeminiBusy();
+      if (busy) sawBusy = true;
+
+      const imgs = newImagesSince(beforeSet);
+      if (imgs.length > 0) {
+        if (!lastFoundAt) lastFoundAt = Date.now();
+        // Wait briefly for full image load + busy state to clear
+        if (!busy && Date.now() - lastFoundAt > 1800) {
+          return imgs;
+        }
+      } else if (sawBusy && !busy && Date.now() - start > 10000) {
+        // Finished busy without producing an image (text-only error/refusal)
+        await sleep(1500);
+        const retryCheck = newImagesSince(beforeSet);
+        if (retryCheck.length > 0) return retryCheck;
+        throw new Error('Gemini 未返回图片（可能触发文本回复或风控）');
+      }
+      await sleep(POLL_MS);
+    }
+    throw new Error('等待生成超时');
+  }
+
+  // ---------- Queue Builder & Runner ----------
+  function formatOutputName(template, vars) {
+    let out = template
+      .replace(/\{name\}/g, vars.name)
+      .replace(/\{i\}/g, String(vars.varIndex))
+      .replace(/\{index\}/g, String(vars.globalIndex))
+      .replace(/\{folder\}/g, vars.folder)
+      .replace(/\{preset\}/g, vars.preset);
+    out = sanitizeFilename(out);
+    if (!out.toLowerCase().endsWith('.png')) out += '.png';
+    return out;
+  }
+
+  function buildQueue() {
+    const allImages = STATE.sources.flatMap((s) => s.files);
+    if (!allImages.length) throw new Error('请先添加至少一个包含图片的文件夹');
+    if (!STATE.outputDirHandle) throw new Error('请先选择输出文件夹');
+
+    const prompts = STATE.ui.promptBox.value
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!prompts.length) throw new Error('提示词不能为空（每行一条）');
+
+    const tpl = STATE.ui.namingInput.value.trim() || '{name}-{i}';
+    const activePreset = STATE.presets.find((p) => p.id === STATE.activePresetId);
+    const presetName = activePreset ? activePreset.name : 'custom';
+
+    const tasks = [];
+    let globalIdx = 1;
+    for (const imgItem of allImages) {
+      for (let k = 0; k < prompts.length; k += 1) {
+        const targetFilename = formatOutputName(tpl, {
+          name: imgItem.baseName,
+          varIndex: k + 1,
+          globalIndex: globalIdx,
+          folder: imgItem.folderName,
+          preset: presetName,
+        });
+        tasks.push({
+          id: globalIdx,
+          file: imgItem.file,
+          baseName: imgItem.baseName,
+          prompt: prompts[k],
+          targetFilename,
+        });
+        globalIdx += 1;
+      }
+    }
+    return tasks;
+  }
+
+  async function runQueue() {
+    try {
+      STATE.queue = buildQueue();
+    } catch (err) {
+      setStatus(err.message, 'error');
+      return;
+    }
+
+    STATE.running = true;
+    STATE.paused = false;
+    STATE.stopRequested = false;
+    updateControlButtons();
+
+    const skipExisting = STATE.ui.skipExistingChk.checked;
+    const enforce3x2 = STATE.ui.enforce3x2Chk.checked;
+    const total = STATE.queue.length;
+    let doneCount = 0;
+    let skipCount = 0;
+    let errCount = 0;
+
+    log(`开始任务：共 ${total} 条（1图×逐条提示词连续运行）`);
+
+    for (let idx = 0; idx < total; idx += 1) {
+      if (STATE.stopRequested) break;
+      while (STATE.paused && !STATE.stopRequested) {
+        await sleep(400);
+      }
+      if (STATE.stopRequested) break;
+
+      const task = STATE.queue[idx];
+      setStatus(`进度 ${idx + 1}/${total} · 处理 ${task.targetFilename}`, 'ok');
+
+      if (skipExisting && (await fileExistsInOutputDir(task.targetFilename))) {
+        skipCount += 1;
+        log(`[跳过] ${task.targetFilename} 已存在`);
+        continue;
+      }
+
+      try {
+        const before = snapshotImages();
+        await attachSingleFile(task.file);
+        setComposerText(task.prompt);
+        await sleep(300);
+
+        const sendBtn = findSendButton();
+        if (!sendBtn) throw new Error('未找到发送按钮');
+        sendBtn.click();
+
+        const newUrls = await waitForReplyImages(before);
+        const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
+        const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
+        await writeBlobToOutputDir(task.targetFilename, finalBlob);
+
+        doneCount += 1;
+        log(`[完成] ${task.targetFilename}`);
+      } catch (err) {
+        errCount += 1;
+        log(`[失败] ${task.targetFilename}: ${err.message}`);
+      }
+
+      await sleep(1200);
+    }
+
+    STATE.running = false;
+    STATE.paused = false;
+    updateControlButtons();
+    setStatus(`全部结束：成功 ${doneCount} · 跳过 ${skipCount} · 失败 ${errCount}`, errCount ? 'warn' : 'ok');
+  }
+
+  // ---------- UI Construction ----------
+  function log(msg) {
+    if (!STATE.ui) return;
+    const t = new Date().toTimeString().slice(0, 8);
+    STATE.ui.logBox.textContent += `[${t}] ${msg}\n`;
+    STATE.ui.logBox.scrollTop = STATE.ui.logBox.scrollHeight;
+  }
+
+  function setStatus(text, kind = '') {
+    if (!STATE.ui) return;
+    STATE.ui.statusBox.textContent = text;
+    STATE.ui.statusBox.dataset.kind = kind;
+  }
+
+  function renderSources() {
+    const box = STATE.ui.sourceChips;
+    box.innerHTML = '';
+    let totalFiles = 0;
+    for (const src of STATE.sources) {
+      totalFiles += src.files.length;
+      const chip = document.createElement('span');
+      chip.className = 'gbb-chip';
+      chip.textContent = `${src.label} (${src.files.length})`;
+      const rm = document.createElement('button');
+      rm.textContent = '×';
+      rm.title = '移除';
+      rm.onclick = () => {
+        STATE.sources = STATE.sources.filter((x) => x.id !== src.id);
+        renderSources();
+      };
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    }
+    STATE.ui.sourceCountLabel.textContent = `输入图源（${totalFiles} 张）`;
+  }
+
+  function renderPresetSelect() {
+    const sel = STATE.ui.presetSelect;
+    sel.innerHTML = '';
+    for (const p of STATE.presets) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.name} (${p.prompts.length}条)`;
+      sel.appendChild(opt);
+    }
+    if (!STATE.presets.some((p) => p.id === STATE.activePresetId)) {
+      STATE.activePresetId = STATE.presets[0]?.id || '';
+    }
+    sel.value = STATE.activePresetId;
+    const active = STATE.presets.find((p) => p.id === STATE.activePresetId);
+    STATE.ui.promptBox.value = active ? active.prompts.join('\n') : '';
+  }
+
+  function updateControlButtons() {
+    const { startBtn, pauseBtn, stopBtn } = STATE.ui;
+    startBtn.disabled = STATE.running;
+    pauseBtn.disabled = !STATE.running;
+    pauseBtn.textContent = STATE.paused ? '继续' : '暂停';
+    stopBtn.disabled = !STATE.running;
+  }
+
+  function makeDraggable(panel, handle) {
+    let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
+    handle.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) return;
+      dragging = true;
+      sx = e.clientX;
+      sy = e.clientY;
+      const r = panel.getBoundingClientRect();
+      ox = r.left;
+      oy = r.top;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      panel.style.left = `${Math.max(8, ox + (e.clientX - sx))}px`;
+      panel.style.top = `${Math.max(8, oy + (e.clientY - sy))}px`;
+      panel.style.right = 'auto';
+    });
+    window.addEventListener('mouseup', () => { dragging = false; });
+  }
+
+  async function mountUI() {
+    if (document.getElementById('gbb-panel')) return;
+    const settings = await loadPresetsAndSettings();
+
+    const panel = document.createElement('div');
+    panel.id = 'gbb-panel';
+    panel.innerHTML = `
+      <div id="gbb-head">
+        <div id="gbb-head-title">
+          <strong>Nano Banana Batch Studio</strong>
+          <span>多文件夹逐图队列 · 3:2 直写本地目录</span>
+        </div>
+        <div id="gbb-head-actions">
+          <button class="gbb-icon-btn" id="gbb-toggle" title="折叠/展开">–</button>
+        </div>
+      </div>
+      <div id="gbb-body">
+        <div class="gbb-section">
+          <div class="gbb-label-row">
+            <span id="gbb-source-count">输入图源（0 张）</span>
+            <div class="gbb-row">
+              <button class="gbb-btn small" id="gbb-add-folder">+ 添加文件夹</button>
+              <button class="gbb-btn small" id="gbb-add-files">+ 选图片</button>
+              <input type="file" id="gbb-file-input" accept="image/*" multiple hidden />
+            </div>
+          </div>
+          <div class="gbb-chips" id="gbb-source-chips"></div>
+        </div>
+
+        <div class="gbb-section">
+          <div class="gbb-label-row">
+            <span id="gbb-out-dir">📂 未选择输出目录</span>
+            <button class="gbb-btn small" id="gbb-pick-out">选择输出文件夹</button>
+          </div>
+          <div class="gbb-row">
+            <input class="gbb-input" id="gbb-naming" placeholder="命名模板，如 {name}-{i}" />
+          </div>
+          <div class="gbb-hint">变量：{name} 原图名 · {i} 变体序号 · {index} 总序号 · {folder} 原目录</div>
+          <div class="gbb-row">
+            <label class="gbb-check"><input type="checkbox" id="gbb-skip-existing" checked /> 跳过已存在文件</label>
+            <label class="gbb-check"><input type="checkbox" id="gbb-enforce-3x2" checked /> 自动转精确 3:2 PNG</label>
+          </div>
+        </div>
+
+        <div class="gbb-section">
+          <div class="gbb-label-row">
+            <span>提示词预设（每行 1 条，逐图循环）</span>
+          </div>
+          <div class="gbb-row">
+            <select class="gbb-select" id="gbb-preset-select"></select>
+            <button class="gbb-btn small" id="gbb-preset-save">保存</button>
+            <button class="gbb-btn small" id="gbb-preset-new">另存</button>
+            <button class="gbb-btn small danger" id="gbb-preset-del">删</button>
+          </div>
+          <textarea class="gbb-textarea" id="gbb-prompt" placeholder="每行一条提示词，1图会依次跑完这里的所有行"></textarea>
+          <div class="gbb-row">
+            <button class="gbb-btn small" id="gbb-export-presets">导出预设 JSON</button>
+            <button class="gbb-btn small" id="gbb-import-presets">导入预设 JSON</button>
+            <input type="file" id="gbb-import-input" accept=".json,application/json" hidden />
+          </div>
+        </div>
+
+        <div class="gbb-row">
+          <button class="gbb-btn primary" id="gbb-start" style="flex:1">开始批量生成</button>
+          <button class="gbb-btn" id="gbb-pause" disabled>暂停</button>
+          <button class="gbb-btn danger" id="gbb-stop" disabled>停止</button>
+        </div>
+
+        <div class="gbb-status" id="gbb-status">就绪：添加文件夹并选择输出目录后即可开跑</div>
+        <div class="gbb-log" id="gbb-log"></div>
+      </div>
+    `;
+
+    document.documentElement.appendChild(panel);
+    makeDraggable(panel, panel.querySelector('#gbb-head'));
+
+    STATE.ui = {
+      panel,
+      sourceCountLabel: panel.querySelector('#gbb-source-count'),
+      sourceChips: panel.querySelector('#gbb-source-chips'),
+      outDirLabel: panel.querySelector('#gbb-out-dir'),
+      namingInput: panel.querySelector('#gbb-naming'),
+      skipExistingChk: panel.querySelector('#gbb-skip-existing'),
+      enforce3x2Chk: panel.querySelector('#gbb-enforce-3x2'),
+      presetSelect: panel.querySelector('#gbb-preset-select'),
+      promptBox: panel.querySelector('#gbb-prompt'),
+      startBtn: panel.querySelector('#gbb-start'),
+      pauseBtn: panel.querySelector('#gbb-pause'),
+      stopBtn: panel.querySelector('#gbb-stop'),
+      statusBox: panel.querySelector('#gbb-status'),
+      logBox: panel.querySelector('#gbb-log'),
+    };
+
+    STATE.ui.namingInput.value = settings.namingTemplate || '{name}-{i}';
+    STATE.ui.skipExistingChk.checked = settings.skipExisting !== false;
+    STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 !== false;
+
+    renderPresetSelect();
+
+    panel.querySelector('#gbb-toggle').onclick = () => {
+      panel.classList.toggle('collapsed');
+      panel.querySelector('#gbb-toggle').textContent = panel.classList.contains('collapsed') ? '+' : '–';
+    };
+    panel.querySelector('#gbb-add-folder').onclick = addInputFolder;
+    const fileInput = panel.querySelector('#gbb-file-input');
+    panel.querySelector('#gbb-add-files').onclick = () => fileInput.click();
+    fileInput.onchange = () => { addLooseFiles(fileInput.files); fileInput.value = ''; };
+    panel.querySelector('#gbb-pick-out').onclick = pickOutputFolder;
+
+    STATE.ui.namingInput.onchange = () => saveSettings({ namingTemplate: STATE.ui.namingInput.value });
+    STATE.ui.skipExistingChk.onchange = () => saveSettings({ skipExisting: STATE.ui.skipExistingChk.checked });
+    STATE.ui.enforce3x2Chk.onchange = () => saveSettings({ enforce3x2: STATE.ui.enforce3x2Chk.checked });
+
+    STATE.ui.presetSelect.onchange = () => {
+      STATE.activePresetId = STATE.ui.presetSelect.value;
+      saveSettings({ activePresetId: STATE.activePresetId });
+      renderPresetSelect();
+    };
+
+    panel.querySelector('#gbb-preset-save').onclick = async () => {
+      const p = STATE.presets.find((x) => x.id === STATE.activePresetId);
+      if (!p) return;
+      p.prompts = STATE.ui.promptBox.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      await savePresets();
+      renderPresetSelect();
+      setStatus(`已更新预设「${p.name}」`, 'ok');
+    };
+
+    panel.querySelector('#gbb-preset-new').onclick = async () => {
+      const name = window.prompt('输入新预设名称：', '我的自定义提示词');
+      if (!name || !name.trim()) return;
+      const newPreset = {
+        id: `preset-${Date.now()}`,
+        name: name.trim(),
+        prompts: STATE.ui.promptBox.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean),
+      };
+      STATE.presets.push(newPreset);
+      STATE.activePresetId = newPreset.id;
+      await savePresets();
+      await saveSettings({ activePresetId: newPreset.id });
+      renderPresetSelect();
+      setStatus(`已创建预设「${newPreset.name}」`, 'ok');
+    };
+
+    panel.querySelector('#gbb-preset-del').onclick = async () => {
+      if (STATE.presets.length <= 1) {
+        setStatus('至少保留 1 个预设', 'warn');
+        return;
+      }
+      STATE.presets = STATE.presets.filter((x) => x.id !== STATE.activePresetId);
+      await savePresets();
+      renderPresetSelect();
+      setStatus('已删除当前预设', 'ok');
+    };
+
+    panel.querySelector('#gbb-export-presets').onclick = () => {
+      const blob = new Blob([JSON.stringify(STATE.presets, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'gemini-banana-presets.json';
+      a.click();
+    };
+
+    const importInput = panel.querySelector('#gbb-import-input');
+    panel.querySelector('#gbb-import-presets').onclick = () => importInput.click();
+    importInput.onchange = async () => {
+      const f = importInput.files?.[0];
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        if (!Array.isArray(parsed) || !parsed.length) throw new Error('JSON 格式无效');
+        STATE.presets = parsed;
+        STATE.activePresetId = parsed[0].id;
+        await savePresets();
+        renderPresetSelect();
+        setStatus(`已导入 ${parsed.length} 个预设`, 'ok');
+      } catch (err) {
+        setStatus(`导入失败: ${err.message}`, 'error');
+      }
+      importInput.value = '';
+    };
+
+    STATE.ui.startBtn.onclick = runQueue;
+    STATE.ui.pauseBtn.onclick = () => {
+      STATE.paused = !STATE.paused;
+      updateControlButtons();
+      setStatus(STATE.paused ? '已暂停' : '继续执行中...', 'warn');
+    };
+    STATE.ui.stopBtn.onclick = () => {
+      STATE.stopRequested = true;
+      STATE.paused = false;
+      updateControlButtons();
+      setStatus('正在停止当前任务...', 'warn');
+    };
+  }
+
+  mountUI();
+})();
