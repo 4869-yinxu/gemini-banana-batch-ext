@@ -49,6 +49,12 @@
       ? res[STORAGE_PRESETS_KEY]
       : window.GBB_DEFAULT_PRESETS;
     STATE.presets = savedPresets.map((p) => ({ ...p, prompts: [...p.prompts] }));
+    // Ensure newly added built-in presets appear without overwriting user's existing presets
+    for (const def of window.GBB_DEFAULT_PRESETS) {
+      if (!STATE.presets.some((p) => p.id === def.id)) {
+        STATE.presets.push({ ...def, prompts: [...def.prompts] });
+      }
+    }
     const settings = res[STORAGE_SETTINGS_KEY] || {};
     STATE.activePresetId = settings.activePresetId || STATE.presets[0]?.id || '';
     return settings;
