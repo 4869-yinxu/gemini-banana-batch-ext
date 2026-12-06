@@ -367,28 +367,23 @@
   }
 
   async function attachSingleFile(file) {
-    let input = findFileInput();
-    if (!input) {
-      const attachBtn = Array.from(document.querySelectorAll('button')).find((b) => {
-        const lbl = [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ');
-        return visible(b) && !insidePanel(b) && /(附件|添加|上传|attach|upload|\+)/i.test(lbl);
-      });
-      if (attachBtn) {
-        attachBtn.click();
-        await sleep(350);
-        input = findFileInput();
-      }
+    // Close any accidentally opened image preview lightbox first
+    if (document.querySelector('[aria-label*="close" i][role="button"], .image-viewer, .lightbox')) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      await sleep(200);
     }
 
     const dt = new DataTransfer();
     dt.items.add(file);
 
+    const input = findFileInput();
     if (input) {
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
+      // Paste directly into composer first to avoid clicking any unrelated '+'/image button
       const composer = findComposer();
-      if (!composer) throw new Error('未找到上传入口');
+      if (!composer) throw new Error('未找到输入框或上传入口');
       composer.focus();
       let ev;
       try {
@@ -456,38 +451,75 @@
     return buttons.some((b) => re.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')));
   }
 
+  function isUserUploadedImg(img) {
+    if (!img) return false;
+    // Never treat the user's own uploaded image in user-query or composer preview as a generated output
+    if (img.closest('user-query, user-query-content, [data-message-author-role="user"], .user-query-container, .query-content, .file-preview, .attachment-preview')) {
+      return true;
+    }
+    const src = img.currentSrc || img.src || '';
+    if (src.startsWith('blob:')) return true;
+    return false;
+  }
+
   function getGeneratedImages() {
     return Array.from(document.querySelectorAll('img')).filter((img) => {
       if (!visible(img) || insidePanel(img)) return false;
+      if (isUserUploadedImg(img)) return false;
       const r = img.getBoundingClientRect();
-      // Exclude composer attachment thumbnails near the bottom input area
       if (r.width < 140 || r.height < 140) return false;
       if (!img.complete || (img.naturalWidth > 0 && img.naturalWidth < 128)) return false;
       return !!(img.currentSrc || img.src);
     });
   }
 
-  function snapshotImages() {
-    return new Set(getGeneratedImages().map((i) => i.currentSrc || i.src));
+  function getModelResponses() {
+    return Array.from(document.querySelectorAll('model-response, [data-message-author-role="model"], message-content'))
+      .filter((el) => !insidePanel(el));
   }
 
-  function newImagesSince(beforeSet) {
+  function checkQuotaExceededReply(beforeModelCount) {
+    const responses = getModelResponses();
+    if (responses.length <= beforeModelCount) return null;
+    const latest = responses[responses.length - 1];
+    const txt = (latest.textContent || '').trim();
+    if (!txt) return null;
+    if (/(limit resets|check your usage|usage limit|as soon as your limit|reached.*limit|达到上限|配额已用完|额度已用完|重置后)/i.test(txt)) {
+      return txt.slice(0, 120);
+    }
+    return null;
+  }
+
+  function snapshotImages() {
+    return {
+      urls: new Set(getGeneratedImages().map((i) => i.currentSrc || i.src)),
+      modelCount: getModelResponses().length,
+    };
+  }
+
+  function newImagesSince(beforeSnap) {
+    const beforeSet = beforeSnap.urls || beforeSnap;
     return getGeneratedImages()
       .map((i) => i.currentSrc || i.src)
       .filter((src) => !beforeSet.has(src));
   }
 
-  async function waitForReplyImages(beforeSet) {
+  async function waitForReplyImages(beforeSnap) {
     const start = Date.now();
     let sawBusy = false;
     let lastFoundAt = 0;
 
     while (Date.now() - start < TIMEOUT_MS) {
       if (STATE.stopRequested) throw new Error('任务已手动停止');
+      const quotaMsg = checkQuotaExceededReply(beforeSnap.modelCount || 0);
+      if (quotaMsg) {
+        throw new Error(`QUOTA_LIMIT: ${quotaMsg}`);
+      }
+
       const busy = isGeminiBusy();
       if (busy) sawBusy = true;
 
-      const imgs = newImagesSince(beforeSet);
+      const imgs = newImagesSince(beforeSnap);
       if (imgs.length > 0) {
         if (!lastFoundAt) lastFoundAt = Date.now();
         // Wait briefly for full image load + busy state to clear
@@ -498,7 +530,9 @@
         // Gemini sometimes briefly drops busy state right before rendering the image; wait up to 4.5s
         for (let g = 0; g < 9; g += 1) {
           await sleep(500);
-          const retryCheck = newImagesSince(beforeSet);
+          const qm = checkQuotaExceededReply(beforeSnap.modelCount || 0);
+          if (qm) throw new Error(`QUOTA_LIMIT: ${qm}`);
+          const retryCheck = newImagesSince(beforeSnap);
           if (retryCheck.length > 0) return retryCheck;
           if (isGeminiBusy()) break;
         }
@@ -656,7 +690,12 @@
 
   function isNonRetryableError(err) {
     const msg = String(err && err.message ? err.message : err || '').toLowerCase();
-    return /(quota|429|limit|上限|安全|safety|policy|手动停止|权限未授予)/i.test(msg);
+    return /(quota_limit|quota|429|limit|上限|安全|safety|policy|手动停止|权限未授予)/i.test(msg);
+  }
+
+  function isQuotaLimitError(err) {
+    const msg = String(err && err.message ? err.message : err || '');
+    return msg.startsWith('QUOTA_LIMIT:');
   }
 
   async function clearComposerAndAttachments() {
@@ -816,7 +855,12 @@
         });
         await persistFailedTasks();
 
-        if (consecutiveFailures >= 3 && idx < total - 1) {
+        if (isQuotaLimitError(err)) {
+          STATE.paused = true;
+          updateControlButtons();
+          setStatus('Gemini 网页端生图额度已达上限，已自动暂停！', 'error');
+          log('[额度耗尽自动暂停] 停止继续上传，请等额度重置或换号后点「重跑失败项」');
+        } else if (consecutiveFailures >= 3 && idx < total - 1) {
           STATE.paused = true;
           updateControlButtons();
           setStatus('连续失败 3 次已自动暂停，请检查 Gemini 页面状态后点「继续」', 'warn');
@@ -889,7 +933,12 @@
           await persistFailedTasks();
         }
         log(`[重跑仍失败] ${item.targetFilename}: ${err.message}`);
-        if (consecutiveFailures >= 3 && i < batch.length - 1) {
+        if (isQuotaLimitError(err)) {
+          STATE.paused = true;
+          updateControlButtons();
+          setStatus('Gemini 网页端生图额度已达上限，重跑已自动暂停！', 'error');
+          log('[额度耗尽自动暂停] 停止继续上传，请等额度重置后点「重跑失败项」');
+        } else if (consecutiveFailures >= 3 && i < batch.length - 1) {
           STATE.paused = true;
           updateControlButtons();
           setStatus('重跑连续失败 3 次已自动暂停，请检查页面状态后点「继续」', 'warn');
