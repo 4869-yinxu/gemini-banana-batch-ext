@@ -23,10 +23,15 @@
   const naturalCompare = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 
   function sanitizeFilename(name) {
-    return String(name || 'output')
+    let clean = String(name || 'output')
       .replace(/[\\/:*?"<>|]+/g, '_')
       .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/g, '')
       .trim() || 'output';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clean)) {
+      clean = `_${clean}`;
+    }
+    return clean;
   }
 
   function stripExt(filename) {
@@ -189,20 +194,9 @@
         ctx.drawImage(bitmap, cl, 0, targetW, h, 0, 0, targetW, h);
       }
     } else {
-      // Center-crop to exact 3:2 without stretching
-      const srcRatio = w / h;
-      let sx = 0, sy = 0, sw = w, sh = h;
-      if (srcRatio > 1.5) {
-        sw = Math.round(h * 1.5);
-        sx = Math.floor((w - sw) / 2);
-      } else {
-        sh = Math.round(w / 1.5);
-        sy = Math.floor((h - sh) / 2);
-      }
-      canvas.width = sw;
-      canvas.height = sh;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+      // If aspect ratio differs significantly (e.g. 1:1), do NOT aggressively crop away motifs; save original ratio
+      bitmap.close();
+      return blob;
     }
 
     bitmap.close();
@@ -622,7 +616,7 @@
     const head = el('div', { id: 'gbb-head' },
       el('div', { id: 'gbb-head-title' },
         el('strong', { text: 'Nano Banana Batch Studio' }),
-        el('span', { text: '多文件夹逐图队列 · 3:2 直写本地目录' })
+        el('span', { text: '多文件夹逐图队列 · Win/Mac 直写目录' })
       ),
       el('div', { id: 'gbb-head-actions' }, toggleBtn)
     );
@@ -637,7 +631,7 @@
     const pickOutBtn = el('button', { className: 'gbb-btn small', id: 'gbb-pick-out', text: '选择输出文件夹' });
     const namingInput = el('input', { className: 'gbb-input', id: 'gbb-naming', placeholder: '命名模板，如 {name}-{i}' });
     const skipExistingChk = el('input', { type: 'checkbox', id: 'gbb-skip-existing', checked: true });
-    const enforce3x2Chk = el('input', { type: 'checkbox', id: 'gbb-enforce-3x2', checked: true });
+    const enforce3x2Chk = el('input', { type: 'checkbox', id: 'gbb-enforce-3x2', checked: false });
 
     const presetSelect = el('select', { className: 'gbb-select', id: 'gbb-preset-select' });
     const presetSaveBtn = el('button', { className: 'gbb-btn small', id: 'gbb-preset-save', text: '保存' });
@@ -673,7 +667,7 @@
         el('div', { className: 'gbb-hint', text: '{index} 全部流水号(1,2,3) · {name} 原图名 · {i} 单图变体号(1..N)' }),
         el('div', { className: 'gbb-row' },
           el('label', { className: 'gbb-check' }, skipExistingChk, ' 跳过已存在文件'),
-          el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 自动转精确 3:2 PNG')
+          el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 微调对齐 3:2 (不裁主图)')
         )
       ),
       el('div', { className: 'gbb-section' },
@@ -710,7 +704,7 @@
 
     STATE.ui.namingInput.value = settings.namingTemplate || '{name}-{i}';
     STATE.ui.skipExistingChk.checked = settings.skipExisting !== false;
-    STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 !== false;
+    STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 === true;
 
     renderPresetSelect();
 

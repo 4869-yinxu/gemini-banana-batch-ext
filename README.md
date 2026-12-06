@@ -30,15 +30,14 @@
 
 ---
 
-## 安装步骤
+## 安装步骤（Windows / macOS 通用）
 
-1. 克隆或下载本仓库到本地：
-   ```bash
-   git clone https://github.com/4869-yinxu/gemini-banana-batch-ext.git
-   ```
-2. 打开 Chrome 浏览器，地址栏输入 `chrome://extensions/` 并回车。
-3. 开启右上角的 **「开发者模式」**。
-4. 点击左上角 **「加载已解压的扩展程序」**，选中本仓库根目录 `gemini-banana-batch-ext`。
+1. 在 GitHub 页面点击 **Code → Download ZIP** 下载并解压（或 `git clone https://github.com/4869-yinxu/gemini-banana-batch-ext.git`）。
+2. 打开 **Chrome** 或 **Microsoft Edge** 浏览器：
+   - Chrome 地址栏输入 `chrome://extensions/`
+   - Edge 地址栏输入 `edge://extensions/`
+3. 开启右上角（或左侧）的 **「开发者模式」**。
+4. 点击 **「加载已解压的扩展程序」**（Edge 为 **「加载解压缩的扩展」**），选中解压后的 `gemini-banana-batch-ext` 文件夹即可。
 
 ---
 
