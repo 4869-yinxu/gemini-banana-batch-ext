@@ -411,16 +411,25 @@
     const presetName = activePreset ? activePreset.name : 'custom';
 
     const tasks = [];
+    const usedNames = new Set();
     let globalIdx = 1;
     for (const imgItem of allImages) {
       for (let k = 0; k < prompts.length; k += 1) {
-        const targetFilename = formatOutputName(tpl, {
+        let targetFilename = formatOutputName(tpl, {
           name: imgItem.baseName,
           varIndex: k + 1,
           globalIndex: globalIdx,
           folder: imgItem.folderName,
           preset: presetName,
         });
+        // Prevent accidental overwrite if template lacks a unique variable (e.g. {i} with 1 prompt or duplicate names across folders)
+        if (usedNames.has(targetFilename.toLowerCase())) {
+          const stem = stripExt(targetFilename);
+          let dup = 2;
+          while (usedNames.has(`${stem}-${dup}.png`.toLowerCase())) dup += 1;
+          targetFilename = `${stem}-${dup}.png`;
+        }
+        usedNames.add(targetFilename.toLowerCase());
         tasks.push({
           id: globalIdx,
           file: imgItem.file,
@@ -645,6 +654,10 @@
     const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
     const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
 
+    const tplSeqBtn = el('button', { className: 'gbb-btn small', text: '1,2,3 ({index})' });
+    const tplVarBtn = el('button', { className: 'gbb-btn small', text: '原名-序号 ({name}-{i})' });
+    const tplOrigBtn = el('button', { className: 'gbb-btn small', text: '原名 ({name})' });
+
     const body = el('div', { id: 'gbb-body' },
       el('div', { className: 'gbb-section' },
         el('div', { className: 'gbb-label-row' },
@@ -656,7 +669,8 @@
       el('div', { className: 'gbb-section' },
         el('div', { className: 'gbb-label-row' }, outDirLabel, pickOutBtn),
         el('div', { className: 'gbb-row' }, namingInput),
-        el('div', { className: 'gbb-hint', text: '变量：{name} 原图名 · {i} 变体序号 · {index} 总序号 · {folder} 原目录' }),
+        el('div', { className: 'gbb-row' }, tplSeqBtn, tplVarBtn, tplOrigBtn),
+        el('div', { className: 'gbb-hint', text: '{index} 全部流水号(1,2,3) · {name} 原图名 · {i} 单图变体号(1..N)' }),
         el('div', { className: 'gbb-row' },
           el('label', { className: 'gbb-check' }, skipExistingChk, ' 跳过已存在文件'),
           el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 自动转精确 3:2 PNG')
@@ -710,6 +724,9 @@
     panel.querySelector('#gbb-pick-out').onclick = pickOutputFolder;
 
     STATE.ui.namingInput.onchange = () => saveSettings({ namingTemplate: STATE.ui.namingInput.value });
+    tplSeqBtn.onclick = () => { STATE.ui.namingInput.value = '{index}'; saveSettings({ namingTemplate: '{index}' }); };
+    tplVarBtn.onclick = () => { STATE.ui.namingInput.value = '{name}-{i}'; saveSettings({ namingTemplate: '{name}-{i}' }); };
+    tplOrigBtn.onclick = () => { STATE.ui.namingInput.value = '{name}'; saveSettings({ namingTemplate: '{name}' }); };
     STATE.ui.skipExistingChk.onchange = () => saveSettings({ skipExisting: STATE.ui.skipExistingChk.checked });
     STATE.ui.enforce3x2Chk.onchange = () => saveSettings({ enforce3x2: STATE.ui.enforce3x2Chk.checked });
 
