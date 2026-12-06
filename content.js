@@ -519,7 +519,7 @@
 
   function renderSources() {
     const box = STATE.ui.sourceChips;
-    box.innerHTML = '';
+    box.replaceChildren();
     let totalFiles = 0;
     for (const src of STATE.sources) {
       totalFiles += src.files.length;
@@ -541,7 +541,7 @@
 
   function renderPresetSelect() {
     const sel = STATE.ui.presetSelect;
-    sel.innerHTML = '';
+    sel.replaceChildren();
     for (const p of STATE.presets) {
       const opt = document.createElement('option');
       opt.value = p.id;
@@ -584,97 +584,114 @@
     window.addEventListener('mouseup', () => { dragging = false; });
   }
 
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined) continue;
+      if (k === 'className') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k === 'style') node.setAttribute('style', v);
+      else if (typeof v === 'boolean') {
+        if (v) node.setAttribute(k, '');
+        if (k in node) node[k] = v;
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
   async function mountUI() {
     if (document.getElementById('gbb-panel')) return;
     const settings = await loadPresetsAndSettings();
 
-    const panel = document.createElement('div');
-    panel.id = 'gbb-panel';
-    panel.innerHTML = `
-      <div id="gbb-head">
-        <div id="gbb-head-title">
-          <strong>Nano Banana Batch Studio</strong>
-          <span>多文件夹逐图队列 · 3:2 直写本地目录</span>
-        </div>
-        <div id="gbb-head-actions">
-          <button class="gbb-icon-btn" id="gbb-toggle" title="折叠/展开">–</button>
-        </div>
-      </div>
-      <div id="gbb-body">
-        <div class="gbb-section">
-          <div class="gbb-label-row">
-            <span id="gbb-source-count">输入图源（0 张）</span>
-            <div class="gbb-row">
-              <button class="gbb-btn small" id="gbb-add-folder">+ 添加文件夹</button>
-              <button class="gbb-btn small" id="gbb-add-files">+ 选图片</button>
-              <input type="file" id="gbb-file-input" accept="image/*" multiple hidden />
-            </div>
-          </div>
-          <div class="gbb-chips" id="gbb-source-chips"></div>
-        </div>
+    const toggleBtn = el('button', { className: 'gbb-icon-btn', id: 'gbb-toggle', title: '折叠/展开', text: '–' });
+    const head = el('div', { id: 'gbb-head' },
+      el('div', { id: 'gbb-head-title' },
+        el('strong', { text: 'Nano Banana Batch Studio' }),
+        el('span', { text: '多文件夹逐图队列 · 3:2 直写本地目录' })
+      ),
+      el('div', { id: 'gbb-head-actions' }, toggleBtn)
+    );
 
-        <div class="gbb-section">
-          <div class="gbb-label-row">
-            <span id="gbb-out-dir">📂 未选择输出目录</span>
-            <button class="gbb-btn small" id="gbb-pick-out">选择输出文件夹</button>
-          </div>
-          <div class="gbb-row">
-            <input class="gbb-input" id="gbb-naming" placeholder="命名模板，如 {name}-{i}" />
-          </div>
-          <div class="gbb-hint">变量：{name} 原图名 · {i} 变体序号 · {index} 总序号 · {folder} 原目录</div>
-          <div class="gbb-row">
-            <label class="gbb-check"><input type="checkbox" id="gbb-skip-existing" checked /> 跳过已存在文件</label>
-            <label class="gbb-check"><input type="checkbox" id="gbb-enforce-3x2" checked /> 自动转精确 3:2 PNG</label>
-          </div>
-        </div>
+    const sourceCountLabel = el('span', { id: 'gbb-source-count', text: '输入图源（0 张）' });
+    const addFolderBtn = el('button', { className: 'gbb-btn small', id: 'gbb-add-folder', text: '+ 添加文件夹' });
+    const addFilesBtn = el('button', { className: 'gbb-btn small', id: 'gbb-add-files', text: '+ 选图片' });
+    const fileInput = el('input', { type: 'file', id: 'gbb-file-input', accept: 'image/*', multiple: true, hidden: true });
+    const sourceChips = el('div', { className: 'gbb-chips', id: 'gbb-source-chips' });
 
-        <div class="gbb-section">
-          <div class="gbb-label-row">
-            <span>提示词预设（每行 1 条，逐图循环）</span>
-          </div>
-          <div class="gbb-row">
-            <select class="gbb-select" id="gbb-preset-select"></select>
-            <button class="gbb-btn small" id="gbb-preset-save">保存</button>
-            <button class="gbb-btn small" id="gbb-preset-new">另存</button>
-            <button class="gbb-btn small danger" id="gbb-preset-del">删</button>
-          </div>
-          <textarea class="gbb-textarea" id="gbb-prompt" placeholder="每行一条提示词，1图会依次跑完这里的所有行"></textarea>
-          <div class="gbb-row">
-            <button class="gbb-btn small" id="gbb-export-presets">导出预设 JSON</button>
-            <button class="gbb-btn small" id="gbb-import-presets">导入预设 JSON</button>
-            <input type="file" id="gbb-import-input" accept=".json,application/json" hidden />
-          </div>
-        </div>
+    const outDirLabel = el('span', { id: 'gbb-out-dir', text: '📂 未选择输出目录' });
+    const pickOutBtn = el('button', { className: 'gbb-btn small', id: 'gbb-pick-out', text: '选择输出文件夹' });
+    const namingInput = el('input', { className: 'gbb-input', id: 'gbb-naming', placeholder: '命名模板，如 {name}-{i}' });
+    const skipExistingChk = el('input', { type: 'checkbox', id: 'gbb-skip-existing', checked: true });
+    const enforce3x2Chk = el('input', { type: 'checkbox', id: 'gbb-enforce-3x2', checked: true });
 
-        <div class="gbb-row">
-          <button class="gbb-btn primary" id="gbb-start" style="flex:1">开始批量生成</button>
-          <button class="gbb-btn" id="gbb-pause" disabled>暂停</button>
-          <button class="gbb-btn danger" id="gbb-stop" disabled>停止</button>
-        </div>
+    const presetSelect = el('select', { className: 'gbb-select', id: 'gbb-preset-select' });
+    const presetSaveBtn = el('button', { className: 'gbb-btn small', id: 'gbb-preset-save', text: '保存' });
+    const presetNewBtn = el('button', { className: 'gbb-btn small', id: 'gbb-preset-new', text: '另存' });
+    const presetDelBtn = el('button', { className: 'gbb-btn small danger', id: 'gbb-preset-del', text: '删' });
+    const promptBox = el('textarea', { className: 'gbb-textarea', id: 'gbb-prompt', placeholder: '每行一条提示词，1图会依次跑完这里的所有行' });
+    const exportBtn = el('button', { className: 'gbb-btn small', id: 'gbb-export-presets', text: '导出预设 JSON' });
+    const importBtn = el('button', { className: 'gbb-btn small', id: 'gbb-import-presets', text: '导入预设 JSON' });
+    const importInput = el('input', { type: 'file', id: 'gbb-import-input', accept: '.json,application/json', hidden: true });
 
-        <div class="gbb-status" id="gbb-status">就绪：添加文件夹并选择输出目录后即可开跑</div>
-        <div class="gbb-log" id="gbb-log"></div>
-      </div>
-    `;
+    const startBtn = el('button', { className: 'gbb-btn primary', id: 'gbb-start', style: 'flex:1', text: '开始批量生成' });
+    const pauseBtn = el('button', { className: 'gbb-btn', id: 'gbb-pause', disabled: true, text: '暂停' });
+    const stopBtn = el('button', { className: 'gbb-btn danger', id: 'gbb-stop', disabled: true, text: '停止' });
+    const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
+    const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
 
-    document.documentElement.appendChild(panel);
-    makeDraggable(panel, panel.querySelector('#gbb-head'));
+    const body = el('div', { id: 'gbb-body' },
+      el('div', { className: 'gbb-section' },
+        el('div', { className: 'gbb-label-row' },
+          sourceCountLabel,
+          el('div', { className: 'gbb-row' }, addFolderBtn, addFilesBtn, fileInput)
+        ),
+        sourceChips
+      ),
+      el('div', { className: 'gbb-section' },
+        el('div', { className: 'gbb-label-row' }, outDirLabel, pickOutBtn),
+        el('div', { className: 'gbb-row' }, namingInput),
+        el('div', { className: 'gbb-hint', text: '变量：{name} 原图名 · {i} 变体序号 · {index} 总序号 · {folder} 原目录' }),
+        el('div', { className: 'gbb-row' },
+          el('label', { className: 'gbb-check' }, skipExistingChk, ' 跳过已存在文件'),
+          el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 自动转精确 3:2 PNG')
+        )
+      ),
+      el('div', { className: 'gbb-section' },
+        el('div', { className: 'gbb-label-row' }, el('span', { text: '提示词预设（每行 1 条，逐图循环）' })),
+        el('div', { className: 'gbb-row' }, presetSelect, presetSaveBtn, presetNewBtn, presetDelBtn),
+        promptBox,
+        el('div', { className: 'gbb-row' }, exportBtn, importBtn, importInput)
+      ),
+      el('div', { className: 'gbb-row' }, startBtn, pauseBtn, stopBtn),
+      statusBox,
+      logBox
+    );
+
+    const panel = el('div', { id: 'gbb-panel' }, head, body);
+    (document.body || document.documentElement).appendChild(panel);
+    makeDraggable(panel, head);
 
     STATE.ui = {
       panel,
-      sourceCountLabel: panel.querySelector('#gbb-source-count'),
-      sourceChips: panel.querySelector('#gbb-source-chips'),
-      outDirLabel: panel.querySelector('#gbb-out-dir'),
-      namingInput: panel.querySelector('#gbb-naming'),
-      skipExistingChk: panel.querySelector('#gbb-skip-existing'),
-      enforce3x2Chk: panel.querySelector('#gbb-enforce-3x2'),
-      presetSelect: panel.querySelector('#gbb-preset-select'),
-      promptBox: panel.querySelector('#gbb-prompt'),
-      startBtn: panel.querySelector('#gbb-start'),
-      pauseBtn: panel.querySelector('#gbb-pause'),
-      stopBtn: panel.querySelector('#gbb-stop'),
-      statusBox: panel.querySelector('#gbb-status'),
-      logBox: panel.querySelector('#gbb-log'),
+      sourceCountLabel,
+      sourceChips,
+      outDirLabel,
+      namingInput,
+      skipExistingChk,
+      enforce3x2Chk,
+      presetSelect,
+      promptBox,
+      startBtn,
+      pauseBtn,
+      stopBtn,
+      statusBox,
+      logBox,
     };
 
     STATE.ui.namingInput.value = settings.namingTemplate || '{name}-{i}';
@@ -688,7 +705,6 @@
       panel.querySelector('#gbb-toggle').textContent = panel.classList.contains('collapsed') ? '+' : '–';
     };
     panel.querySelector('#gbb-add-folder').onclick = addInputFolder;
-    const fileInput = panel.querySelector('#gbb-file-input');
     panel.querySelector('#gbb-add-files').onclick = () => fileInput.click();
     fileInput.onchange = () => { addLooseFiles(fileInput.files); fileInput.value = ''; };
     panel.querySelector('#gbb-pick-out').onclick = pickOutputFolder;
@@ -747,7 +763,6 @@
       a.click();
     };
 
-    const importInput = panel.querySelector('#gbb-import-input');
     panel.querySelector('#gbb-import-presets').onclick = () => importInput.click();
     importInput.onchange = async () => {
       const f = importInput.files?.[0];
@@ -779,6 +794,19 @@
       setStatus('正在停止当前任务...', 'warn');
     };
   }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === 'TOGGLE_GBB_PANEL') {
+      const p = document.getElementById('gbb-panel');
+      if (p) {
+        p.classList.toggle('collapsed');
+        const btn = p.querySelector('#gbb-toggle');
+        if (btn) btn.textContent = p.classList.contains('collapsed') ? '+' : '–';
+      } else {
+        mountUI();
+      }
+    }
+  });
 
   mountUI();
 })();

@@ -1,3 +1,18 @@
+// Clicking the extension toolbar icon toggles the panel on Gemini, or opens Gemini in a new tab
+chrome.action.onClicked.addListener(async (tab) => {
+  if (tab && tab.id && tab.url && tab.url.startsWith('https://gemini.google.com/')) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_GBB_PANEL' });
+      return;
+    } catch {
+      // Content script not yet injected on an old tab -> reload it
+      chrome.tabs.reload(tab.id);
+      return;
+    }
+  }
+  chrome.tabs.create({ url: 'https://gemini.google.com/app' });
+});
+
 // CORS-free full-resolution image fetcher for Gemini generated images
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.type !== 'FETCH_IMAGE_BASE64') return false;
