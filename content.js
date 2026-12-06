@@ -895,14 +895,33 @@
     STATE.running = false;
     STATE.paused = false;
     updateControlButtons();
-    setStatus(`失败项重跑结束：成功补回 ${fixedCount} 条，剩余失败 ${STATE.failedTasks.length} 条`, STATE.failedTasks.length ? 'warn' : 'ok');
+    const summary = `失败项重跑结束：成功补回 ${fixedCount} 条，剩余失败 ${STATE.failedTasks.length} 条`;
+    setStatus(summary, STATE.failedTasks.length ? 'warn' : 'ok');
+    // Update saved lastTaskInfo so resolved failures are not re-recovered on refresh
+    const curLast = await loadLastTaskInfo();
+    if (curLast) {
+      const cleanedLogs = STATE.ui.logBox.textContent.trim().split('\n')
+        .filter((l) => !/\[失败\]/.test(l) || STATE.failedTasks.some((f) => l.includes(f.targetFilename)))
+        .slice(-30)
+        .join('\n');
+      await saveLastTaskInfo({
+        ...curLast,
+        failed: STATE.failedTasks.length,
+        statusText: summary,
+        logs: cleanedLogs,
+      });
+    }
   }
 
   // ---------- UI Construction ----------
   function log(msg) {
     if (!STATE.ui) return;
     const t = new Date().toTimeString().slice(0, 8);
-    STATE.ui.logBox.textContent += `[${t}] ${msg}\n`;
+    const lines = STATE.ui.logBox.textContent ? STATE.ui.logBox.textContent.trimEnd().split('\n') : [];
+    lines.push(`[${t}] ${msg}`);
+    // Keep only the latest 40 lines to avoid clutter and memory bloat
+    if (lines.length > 40) lines.splice(0, lines.length - 40);
+    STATE.ui.logBox.textContent = `${lines.join('\n')}\n`;
     STATE.ui.logBox.scrollTop = STATE.ui.logBox.scrollHeight;
   }
 
@@ -1076,6 +1095,7 @@
     const stopBtn = el('button', { className: 'gbb-btn danger', id: 'gbb-stop', disabled: true, text: '停止' });
     const retryFailedBtn = el('button', { className: 'gbb-btn', id: 'gbb-retry-failed', style: 'flex:1', disabled: true, text: '重跑失败项 (0)' });
     const clearFailedBtn = el('button', { className: 'gbb-btn small danger', id: 'gbb-clear-failed', disabled: true, text: '清空失败' });
+    const clearLogBtn = el('button', { className: 'gbb-btn small', id: 'gbb-clear-log', text: '清日志' });
     const lastTaskBox = el('div', { className: 'gbb-last-task', id: 'gbb-last-task', style: 'display:none' });
     const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
     const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
@@ -1111,7 +1131,7 @@
         el('div', { className: 'gbb-row' }, exportBtn, importBtn, importInput)
       ),
       el('div', { className: 'gbb-row' }, startBtn, pauseBtn, stopBtn),
-      el('div', { className: 'gbb-row' }, retryFailedBtn, clearFailedBtn),
+      el('div', { className: 'gbb-row' }, retryFailedBtn, clearFailedBtn, clearLogBtn),
       lastTaskBox,
       statusBox,
       logBox
@@ -1281,7 +1301,18 @@
     clearFailedBtn.onclick = async () => {
       STATE.failedTasks = [];
       await persistFailedTasks();
+      const curLast = await loadLastTaskInfo();
+      if (curLast) {
+        const cleanedLogs = (curLast.logs || '').split('\n').filter((l) => !/\[失败\]/.test(l)).join('\n');
+        await saveLastTaskInfo({ ...curLast, failed: 0, logs: cleanedLogs });
+      }
       setStatus('已清空失败记录', 'ok');
+    };
+    clearLogBtn.onclick = async () => {
+      STATE.ui.logBox.textContent = '';
+      const curLast = await loadLastTaskInfo();
+      if (curLast) await saveLastTaskInfo({ ...curLast, logs: '' });
+      setStatus('日志已清理', 'ok');
     };
     STATE.ui.pauseBtn.onclick = () => {
       STATE.paused = !STATE.paused;
