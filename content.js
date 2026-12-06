@@ -228,6 +228,24 @@
     }
   }
 
+  async function getMaxNumberInOutputDir() {
+    if (!STATE.outputDirHandle) return 0;
+    let maxNum = 0;
+    try {
+      for await (const entry of STATE.outputDirHandle.values()) {
+        if (entry.kind !== 'file') continue;
+        const m = entry.name.match(/^(\d+)\.[a-z0-9]+$/i);
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (n > maxNum) maxNum = n;
+        }
+      }
+    } catch {
+      return 0;
+    }
+    return maxNum;
+  }
+
   async function writeBlobToOutputDir(filename, blob) {
     if (!STATE.outputDirHandle) throw new Error('尚未选择输出文件夹');
     const fileHandle = await STATE.outputDirHandle.getFileHandle(filename, { create: true });
@@ -470,7 +488,7 @@
     return out;
   }
 
-  function buildQueue() {
+  async function buildQueue() {
     const allImages = STATE.sources.flatMap((s) => s.files);
     if (!allImages.length) throw new Error('请先添加至少一个包含图片的文件夹');
     if (!STATE.outputDirHandle) throw new Error('请先选择输出文件夹');
@@ -485,9 +503,12 @@
     const activePreset = STATE.presets.find((p) => p.id === STATE.activePresetId);
     const presetName = activePreset ? activePreset.name : 'custom';
 
+    const autoContinue = STATE.ui.autoContinueChk.checked && tpl.includes('{index}');
+    const startOffset = autoContinue ? await getMaxNumberInOutputDir() : 0;
+
     const tasks = [];
     const usedNames = new Set();
-    let globalIdx = 1;
+    let globalIdx = startOffset + 1;
     for (const imgItem of allImages) {
       for (let k = 0; k < prompts.length; k += 1) {
         let targetFilename = formatOutputName(tpl, {
@@ -527,7 +548,7 @@
       }
     }
     try {
-      STATE.queue = buildQueue();
+      STATE.queue = await buildQueue();
     } catch (err) {
       setStatus(err.message, 'error');
       return;
@@ -770,6 +791,7 @@
     const pickOutBtn = el('button', { className: 'gbb-btn small', id: 'gbb-pick-out', text: '选择输出文件夹' });
     const namingInput = el('input', { className: 'gbb-input', id: 'gbb-naming', placeholder: '命名模板，如 {name}-{i}' });
     const skipExistingChk = el('input', { type: 'checkbox', id: 'gbb-skip-existing', checked: true });
+    const autoContinueChk = el('input', { type: 'checkbox', id: 'gbb-auto-continue', checked: true });
     const enforce3x2Chk = el('input', { type: 'checkbox', id: 'gbb-enforce-3x2', checked: false });
 
     const presetSelect = el('select', { className: 'gbb-select', id: 'gbb-preset-select' });
@@ -808,6 +830,7 @@
         el('div', { className: 'gbb-hint', text: '{index} 全部流水号(1,2,3) · {name} 原图名 · {i} 单图变体号(1..N)' }),
         el('div', { className: 'gbb-row' },
           el('label', { className: 'gbb-check' }, skipExistingChk, ' 跳过已存在文件'),
+          el('label', { className: 'gbb-check' }, autoContinueChk, ' 流水号顺延目录最大号'),
           el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 微调对齐 3:2 (不裁主图)')
         )
       ),
@@ -835,6 +858,7 @@
       outDirLabel,
       namingInput,
       skipExistingChk,
+      autoContinueChk,
       enforce3x2Chk,
       presetSelect,
       promptBox,
@@ -848,6 +872,7 @@
 
     STATE.ui.namingInput.value = settings.namingTemplate || '{name}-{i}';
     STATE.ui.skipExistingChk.checked = settings.skipExisting !== false;
+    STATE.ui.autoContinueChk.checked = settings.autoContinueIndex !== false;
     STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 === true;
 
     renderPresetSelect();
@@ -894,6 +919,7 @@
     tplVarBtn.onclick = () => { STATE.ui.namingInput.value = '{name}-{i}'; saveSettings({ namingTemplate: '{name}-{i}' }); };
     tplOrigBtn.onclick = () => { STATE.ui.namingInput.value = '{name}'; saveSettings({ namingTemplate: '{name}' }); };
     STATE.ui.skipExistingChk.onchange = () => saveSettings({ skipExisting: STATE.ui.skipExistingChk.checked });
+    STATE.ui.autoContinueChk.onchange = () => saveSettings({ autoContinueIndex: STATE.ui.autoContinueChk.checked });
     STATE.ui.enforce3x2Chk.onchange = () => saveSettings({ enforce3x2: STATE.ui.enforce3x2Chk.checked });
 
     STATE.ui.presetSelect.onchange = () => {
