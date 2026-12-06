@@ -422,6 +422,27 @@
     return buttons[0] || null;
   }
 
+  function isButtonEnabled(btn) {
+    if (!btn) return false;
+    if (btn.disabled) return false;
+    const aria = btn.getAttribute('aria-disabled');
+    return aria !== 'true';
+  }
+
+  async function waitAndClickSend(timeoutMs = 18000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (STATE.stopRequested) throw new Error('任务已手动停止');
+      const btn = findSendButton();
+      if (btn && isButtonEnabled(btn)) {
+        btn.click();
+        return;
+      }
+      await sleep(300);
+    }
+    throw new Error('发送按钮超时未就绪（图片可能仍在上传中）');
+  }
+
   function isGeminiBusy() {
     const buttons = Array.from(document.querySelectorAll('button')).filter((b) => visible(b) && !insidePanel(b));
     const re = /(停止|stop|取消|cancel|中断|终止|生成中|正在生成)/i;
@@ -432,7 +453,10 @@
     return Array.from(document.querySelectorAll('img')).filter((img) => {
       if (!visible(img) || insidePanel(img)) return false;
       const r = img.getBoundingClientRect();
-      return r.width >= 140 && r.height >= 140 && (img.currentSrc || img.src);
+      // Exclude composer attachment thumbnails near the bottom input area
+      if (r.width < 140 || r.height < 140) return false;
+      if (!img.complete || (img.naturalWidth > 0 && img.naturalWidth < 128)) return false;
+      return !!(img.currentSrc || img.src);
     });
   }
 
@@ -464,11 +488,16 @@
           return imgs;
         }
       } else if (sawBusy && !busy && Date.now() - start > 10000) {
-        // Finished busy without producing an image (text-only error/refusal)
-        await sleep(1500);
-        const retryCheck = newImagesSince(beforeSet);
-        if (retryCheck.length > 0) return retryCheck;
-        throw new Error('Gemini 未返回图片（可能触发文本回复或风控）');
+        // Gemini sometimes briefly drops busy state right before rendering the image; wait up to 4.5s
+        for (let g = 0; g < 9; g += 1) {
+          await sleep(500);
+          const retryCheck = newImagesSince(beforeSet);
+          if (retryCheck.length > 0) return retryCheck;
+          if (isGeminiBusy()) break;
+        }
+        if (!isGeminiBusy()) {
+          throw new Error('Gemini 未返回图片（可能触发文本回复或风控）');
+        }
       }
       await sleep(POLL_MS);
     }
@@ -604,27 +633,39 @@
         continue;
       }
 
-      try {
-        const before = snapshotImages();
-        await attachSingleFile(task.file);
-        setComposerText(task.prompt);
-        await sleep(300);
+      let succeeded = false;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        if (STATE.stopRequested) break;
+        try {
+          const before = snapshotImages();
+          await attachSingleFile(task.file);
+          setComposerText(task.prompt);
+          await sleep(300);
 
-        const sendBtn = findSendButton();
-        if (!sendBtn) throw new Error('未找到发送按钮');
-        sendBtn.click();
+          await waitAndClickSend(18000);
 
-        const newUrls = await waitForReplyImages(before);
-        const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
-        const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
-        await writeBlobToOutputDir(task.targetFilename, finalBlob);
+          const newUrls = await waitForReplyImages(before);
+          const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
+          const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
+          await writeBlobToOutputDir(task.targetFilename, finalBlob);
 
-        doneCount += 1;
-        lastFile = task.targetFilename;
-        log(`[完成] ${task.targetFilename}`);
-      } catch (err) {
+          doneCount += 1;
+          lastFile = task.targetFilename;
+          log(`[完成] ${task.targetFilename}`);
+          succeeded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2 && !STATE.stopRequested) {
+            log(`[重试 ${attempt}/1] ${task.targetFilename}: ${err.message}`);
+            await sleep(3500);
+          }
+        }
+      }
+      if (!succeeded && !STATE.stopRequested) {
         errCount += 1;
-        log(`[失败] ${task.targetFilename}: ${err.message}`);
+        log(`[失败] ${task.targetFilename}: ${lastErr ? lastErr.message : '未知错误'}`);
       }
       syncLastTask(`进度 ${idx + 1}/${total}`);
 
