@@ -147,6 +147,65 @@
     }
   }
 
+  async function getMaxNumberInOutputDir() {
+    if (!STATE.outputDirHandle) return 0;
+    let maxNum = 0;
+    for await (const entry of STATE.outputDirHandle.values()) {
+      if (entry.kind !== 'file') continue;
+      const m = entry.name.match(/^(\d+)\.[a-z0-9]+$/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > maxNum) maxNum = n;
+      }
+    }
+    return maxNum;
+  }
+
+  async function convertBlobToPng(blob, align3x2) {
+    if (align3x2) return await convertBlobToExact3x2Png(blob);
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((out) => (out ? resolve(out) : reject(new Error('PNG conversion failed'))), 'image/png');
+    });
+  }
+
+  async function batchConvertLocalToPng() {
+    const allImages = STATE.sources.flatMap((s) => s.files);
+    if (!allImages.length) {
+      setStatus('请先点击「+ 添加文件夹」选入之前手动下载的图片目录', 'error');
+      return;
+    }
+    if (!STATE.outputDirHandle) {
+      setStatus('请先「选择输出文件夹」作为保存与顺延编号的目标目录', 'error');
+      return;
+    }
+
+    const align3x2 = STATE.ui.enforce3x2Chk.checked;
+    let nextNum = (await getMaxNumberInOutputDir()) + 1;
+    let count = 0;
+    log(`开始本地转 PNG：从序号 ${nextNum}.png 开始顺延，共 ${allImages.length} 张`);
+
+    for (const item of allImages) {
+      const targetName = `${nextNum}.png`;
+      try {
+        const pngBlob = await convertBlobToPng(item.file, align3x2);
+        await writeBlobToOutputDir(targetName, pngBlob);
+        log(`[转PNG] ${item.file.name} -> ${targetName}`);
+        nextNum += 1;
+        count += 1;
+        setStatus(`转换中 ${count}/${allImages.length} -> ${targetName}`, 'ok');
+      } catch (err) {
+        log(`[转PNG失败] ${item.file.name}: ${err.message}`);
+      }
+    }
+    setStatus(`旧图转 PNG 完成：共导出 ${count} 张（已顺延至 ${nextNum - 1}.png）`, 'ok');
+  }
+
   async function writeBlobToOutputDir(filename, blob) {
     if (!STATE.outputDirHandle) throw new Error('尚未选择输出文件夹');
     const fileHandle = await STATE.outputDirHandle.getFileHandle(filename, { create: true });
@@ -645,6 +704,13 @@
     const startBtn = el('button', { className: 'gbb-btn primary', id: 'gbb-start', style: 'flex:1', text: '开始批量生成' });
     const pauseBtn = el('button', { className: 'gbb-btn', id: 'gbb-pause', disabled: true, text: '暂停' });
     const stopBtn = el('button', { className: 'gbb-btn danger', id: 'gbb-stop', disabled: true, text: '停止' });
+    const convertPngBtn = el('button', {
+      className: 'gbb-btn',
+      id: 'gbb-convert-png',
+      style: 'flex:1',
+      title: '把输入文件夹里之前手动下载的 jpg/webp/png 全部转为 png，并自动接续输出目录里的最大数字序号',
+      text: '旧图转 PNG（自动顺延序号）',
+    });
     const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
     const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
 
@@ -677,6 +743,7 @@
         el('div', { className: 'gbb-row' }, exportBtn, importBtn, importInput)
       ),
       el('div', { className: 'gbb-row' }, startBtn, pauseBtn, stopBtn),
+      el('div', { className: 'gbb-row' }, convertPngBtn),
       statusBox,
       logBox
     );
@@ -793,6 +860,7 @@
     };
 
     STATE.ui.startBtn.onclick = runQueue;
+    convertPngBtn.onclick = batchConvertLocalToPng;
     STATE.ui.pauseBtn.onclick = () => {
       STATE.paused = !STATE.paused;
       updateControlButtons();
