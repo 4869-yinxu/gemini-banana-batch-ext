@@ -3,6 +3,9 @@
 
   const STORAGE_PRESETS_KEY = 'gbb_custom_presets_v1';
   const STORAGE_SETTINGS_KEY = 'gbb_settings_v1';
+  const STORAGE_LAST_TASK_KEY = 'gbb_last_task_v1';
+  const IDB_NAME = 'gbb_persist_db_v1';
+  const IDB_STORE = 'kv';
   const POLL_MS = 700;
   const TIMEOUT_MS = 10 * 60 * 1000;
   const IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
@@ -59,25 +62,83 @@
     await chrome.storage.local.set({ [STORAGE_SETTINGS_KEY]: { ...cur, ...patch } });
   }
 
+  // ---------- IndexedDB Persistence (Files, Paths, DirHandles) ----------
+  function openIDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+          req.result.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbGet(key) {
+    try {
+      const db = await openIDB();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function idbSet(key, val) {
+    try {
+      const db = await openIDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(val, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // Ignore quota errors gracefully
+    }
+  }
+
+  async function persistSources() {
+    await idbSet('saved_sources', STATE.sources);
+  }
+
+  async function saveLastTaskInfo(info) {
+    await chrome.storage.local.set({ [STORAGE_LAST_TASK_KEY]: info });
+    renderLastTaskInfo(info);
+  }
+
+  async function loadLastTaskInfo() {
+    const res = await chrome.storage.local.get([STORAGE_LAST_TASK_KEY]);
+    return res[STORAGE_LAST_TASK_KEY] || null;
+  }
+
   // ---------- Folder / File Reading ----------
   async function collectImagesFromDir(dirHandle, folderLabel) {
     const found = [];
-    async function walk(handle, prefix) {
+    async function walk(handle, relDir) {
       for await (const entry of handle.values()) {
         if (entry.kind === 'file' && IMAGE_EXT_RE.test(entry.name)) {
           const file = await entry.getFile();
+          const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
           found.push({
             file,
             baseName: stripExt(entry.name),
-            folderName: prefix || folderLabel,
+            folderName: relDir.split('/').pop() || folderLabel,
+            relPath,
           });
         } else if (entry.kind === 'directory') {
-          await walk(entry, entry.name);
+          await walk(entry, relDir ? `${relDir}/${entry.name}` : entry.name);
         }
       }
     }
     await walk(dirHandle, folderLabel);
-    found.sort((a, b) => naturalCompare(a.file.name, b.file.name));
+    found.sort((a, b) => naturalCompare(a.relPath, b.relPath));
     return found;
   }
 
@@ -98,8 +159,9 @@
         label: `📁 ${dirHandle.name}`,
         files: items,
       });
+      await persistSources();
       renderSources();
-      setStatus(`已添加文件夹「${dirHandle.name}」（${items.length} 张图）`, 'ok');
+      setStatus(`已添加文件夹「${dirHandle.name}」（${items.length} 张图，已保存）`, 'ok');
     } catch (err) {
       if (err && err.name !== 'AbortError') {
         setStatus(`读取文件夹失败: ${err.message}`, 'error');
@@ -114,10 +176,28 @@
     STATE.sources.push({
       id: `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       label: `🖼️ 散选图片`,
-      files: imgs.map((file) => ({ file, baseName: stripExt(file.name), folderName: 'selected' })),
+      files: imgs.map((file) => ({
+        file,
+        baseName: stripExt(file.name),
+        folderName: 'selected',
+        relPath: file.webkitRelativePath || file.name,
+      })),
     });
+    persistSources();
     renderSources();
-    setStatus(`已添加 ${imgs.length} 张图片`, 'ok');
+    setStatus(`已添加 ${imgs.length} 张图片（已保存）`, 'ok');
+  }
+
+  async function ensureOutputPermission() {
+    if (!STATE.outputDirHandle) return false;
+    try {
+      const perm = await STATE.outputDirHandle.queryPermission({ mode: 'readwrite' });
+      if (perm === 'granted') return true;
+      const req = await STATE.outputDirHandle.requestPermission({ mode: 'readwrite' });
+      return req === 'granted';
+    } catch {
+      return false;
+    }
   }
 
   async function pickOutputFolder() {
@@ -128,6 +208,7 @@
     try {
       const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
       STATE.outputDirHandle = handle;
+      await idbSet('saved_output_handle', handle);
       STATE.ui.outDirLabel.textContent = `📂 ${handle.name}`;
       setStatus(`输出目录已锁定：${handle.name}`, 'ok');
     } catch (err) {
@@ -145,65 +226,6 @@
     } catch {
       return false;
     }
-  }
-
-  async function getMaxNumberInOutputDir() {
-    if (!STATE.outputDirHandle) return 0;
-    let maxNum = 0;
-    for await (const entry of STATE.outputDirHandle.values()) {
-      if (entry.kind !== 'file') continue;
-      const m = entry.name.match(/^(\d+)\.[a-z0-9]+$/i);
-      if (m) {
-        const n = parseInt(m[1], 10);
-        if (n > maxNum) maxNum = n;
-      }
-    }
-    return maxNum;
-  }
-
-  async function convertBlobToPng(blob, align3x2) {
-    if (align3x2) return await convertBlobToExact3x2Png(blob);
-    const bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    canvas.getContext('2d').drawImage(bitmap, 0, 0);
-    bitmap.close();
-    return await new Promise((resolve, reject) => {
-      canvas.toBlob((out) => (out ? resolve(out) : reject(new Error('PNG conversion failed'))), 'image/png');
-    });
-  }
-
-  async function batchConvertLocalToPng() {
-    const allImages = STATE.sources.flatMap((s) => s.files);
-    if (!allImages.length) {
-      setStatus('请先点击「+ 添加文件夹」选入之前手动下载的图片目录', 'error');
-      return;
-    }
-    if (!STATE.outputDirHandle) {
-      setStatus('请先「选择输出文件夹」作为保存与顺延编号的目标目录', 'error');
-      return;
-    }
-
-    const align3x2 = STATE.ui.enforce3x2Chk.checked;
-    let nextNum = (await getMaxNumberInOutputDir()) + 1;
-    let count = 0;
-    log(`开始本地转 PNG：从序号 ${nextNum}.png 开始顺延，共 ${allImages.length} 张`);
-
-    for (const item of allImages) {
-      const targetName = `${nextNum}.png`;
-      try {
-        const pngBlob = await convertBlobToPng(item.file, align3x2);
-        await writeBlobToOutputDir(targetName, pngBlob);
-        log(`[转PNG] ${item.file.name} -> ${targetName}`);
-        nextNum += 1;
-        count += 1;
-        setStatus(`转换中 ${count}/${allImages.length} -> ${targetName}`, 'ok');
-      } catch (err) {
-        log(`[转PNG失败] ${item.file.name}: ${err.message}`);
-      }
-    }
-    setStatus(`旧图转 PNG 完成：共导出 ${count} 张（已顺延至 ${nextNum - 1}.png）`, 'ok');
   }
 
   async function writeBlobToOutputDir(filename, blob) {
@@ -497,6 +519,13 @@
   }
 
   async function runQueue() {
+    if (STATE.outputDirHandle) {
+      const ok = await ensureOutputPermission();
+      if (!ok) {
+        setStatus('输出目录写入权限未授予，请重新点击「选择输出文件夹」', 'error');
+        return;
+      }
+    }
     try {
       STATE.queue = buildQueue();
     } catch (err) {
@@ -515,8 +544,26 @@
     let doneCount = 0;
     let skipCount = 0;
     let errCount = 0;
+    let lastFile = '';
+    const startedAt = new Date().toLocaleString();
+
+    const syncLastTask = (statusText) => {
+      const lines = STATE.ui.logBox.textContent.trim().split('\n').slice(-30);
+      saveLastTaskInfo({
+        time: startedAt,
+        total,
+        done: doneCount,
+        skipped: skipCount,
+        failed: errCount,
+        lastFile,
+        outputDirName: STATE.outputDirHandle ? STATE.outputDirHandle.name : '',
+        statusText,
+        logs: lines.join('\n'),
+      });
+    };
 
     log(`开始任务：共 ${total} 条（1图×逐条提示词连续运行）`);
+    syncLastTask(`运行中 0/${total}`);
 
     for (let idx = 0; idx < total; idx += 1) {
       if (STATE.stopRequested) break;
@@ -530,7 +577,9 @@
 
       if (skipExisting && (await fileExistsInOutputDir(task.targetFilename))) {
         skipCount += 1;
+        lastFile = task.targetFilename;
         log(`[跳过] ${task.targetFilename} 已存在`);
+        syncLastTask(`跳过 ${idx + 1}/${total}`);
         continue;
       }
 
@@ -550,11 +599,13 @@
         await writeBlobToOutputDir(task.targetFilename, finalBlob);
 
         doneCount += 1;
+        lastFile = task.targetFilename;
         log(`[完成] ${task.targetFilename}`);
       } catch (err) {
         errCount += 1;
         log(`[失败] ${task.targetFilename}: ${err.message}`);
       }
+      syncLastTask(`进度 ${idx + 1}/${total}`);
 
       await sleep(1200);
     }
@@ -562,7 +613,9 @@
     STATE.running = false;
     STATE.paused = false;
     updateControlButtons();
-    setStatus(`全部结束：成功 ${doneCount} · 跳过 ${skipCount} · 失败 ${errCount}`, errCount ? 'warn' : 'ok');
+    const finalStatus = `全部结束：成功 ${doneCount} · 跳过 ${skipCount} · 失败 ${errCount}`;
+    setStatus(finalStatus, errCount ? 'warn' : 'ok');
+    syncLastTask(finalStatus);
   }
 
   // ---------- UI Construction ----------
@@ -579,12 +632,28 @@
     STATE.ui.statusBox.dataset.kind = kind;
   }
 
+  function renderLastTaskInfo(info) {
+    if (!STATE.ui || !STATE.ui.lastTaskBox) return;
+    if (!info) {
+      STATE.ui.lastTaskBox.style.display = 'none';
+      return;
+    }
+    STATE.ui.lastTaskBox.style.display = 'block';
+    const dirPart = info.outputDirName ? ` · 输出:${info.outputDirName}` : '';
+    const lastPart = info.lastFile ? ` · 最后:${info.lastFile}` : '';
+    STATE.ui.lastTaskBox.textContent = `上次任务(${info.time})：成功${info.done}/共${info.total} 跳过${info.skipped} 失败${info.failed}${dirPart}${lastPart}`;
+  }
+
   function renderSources() {
     const box = STATE.ui.sourceChips;
     box.replaceChildren();
     let totalFiles = 0;
+    const allPaths = [];
     for (const src of STATE.sources) {
       totalFiles += src.files.length;
+      for (const f of src.files) {
+        allPaths.push(f.relPath || f.file?.name || f.baseName);
+      }
       const chip = document.createElement('span');
       chip.className = 'gbb-chip';
       chip.textContent = `${src.label} (${src.files.length})`;
@@ -593,12 +662,22 @@
       rm.title = '移除';
       rm.onclick = () => {
         STATE.sources = STATE.sources.filter((x) => x.id !== src.id);
+        persistSources();
         renderSources();
       };
       chip.appendChild(rm);
       box.appendChild(chip);
     }
     STATE.ui.sourceCountLabel.textContent = `输入图源（${totalFiles} 张）`;
+    if (STATE.ui.pathList) {
+      if (allPaths.length) {
+        STATE.ui.pathList.style.display = 'block';
+        STATE.ui.pathList.textContent = allPaths.join('\n');
+      } else {
+        STATE.ui.pathList.style.display = 'none';
+        STATE.ui.pathList.textContent = '';
+      }
+    }
   }
 
   function renderPresetSelect() {
@@ -685,6 +764,7 @@
     const addFilesBtn = el('button', { className: 'gbb-btn small', id: 'gbb-add-files', text: '+ 选图片' });
     const fileInput = el('input', { type: 'file', id: 'gbb-file-input', accept: 'image/*', multiple: true, hidden: true });
     const sourceChips = el('div', { className: 'gbb-chips', id: 'gbb-source-chips' });
+    const pathList = el('div', { className: 'gbb-path-list', id: 'gbb-path-list', style: 'display:none' });
 
     const outDirLabel = el('span', { id: 'gbb-out-dir', text: '📂 未选择输出目录' });
     const pickOutBtn = el('button', { className: 'gbb-btn small', id: 'gbb-pick-out', text: '选择输出文件夹' });
@@ -704,13 +784,7 @@
     const startBtn = el('button', { className: 'gbb-btn primary', id: 'gbb-start', style: 'flex:1', text: '开始批量生成' });
     const pauseBtn = el('button', { className: 'gbb-btn', id: 'gbb-pause', disabled: true, text: '暂停' });
     const stopBtn = el('button', { className: 'gbb-btn danger', id: 'gbb-stop', disabled: true, text: '停止' });
-    const convertPngBtn = el('button', {
-      className: 'gbb-btn',
-      id: 'gbb-convert-png',
-      style: 'flex:1',
-      title: '把输入文件夹里之前手动下载的 jpg/webp/png 全部转为 png，并自动接续输出目录里的最大数字序号',
-      text: '旧图转 PNG（自动顺延序号）',
-    });
+    const lastTaskBox = el('div', { className: 'gbb-last-task', id: 'gbb-last-task', style: 'display:none' });
     const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
     const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
 
@@ -724,7 +798,8 @@
           sourceCountLabel,
           el('div', { className: 'gbb-row' }, addFolderBtn, addFilesBtn, fileInput)
         ),
-        sourceChips
+        sourceChips,
+        pathList
       ),
       el('div', { className: 'gbb-section' },
         el('div', { className: 'gbb-label-row' }, outDirLabel, pickOutBtn),
@@ -743,7 +818,7 @@
         el('div', { className: 'gbb-row' }, exportBtn, importBtn, importInput)
       ),
       el('div', { className: 'gbb-row' }, startBtn, pauseBtn, stopBtn),
-      el('div', { className: 'gbb-row' }, convertPngBtn),
+      lastTaskBox,
       statusBox,
       logBox
     );
@@ -756,6 +831,7 @@
       panel,
       sourceCountLabel,
       sourceChips,
+      pathList,
       outDirLabel,
       namingInput,
       skipExistingChk,
@@ -765,6 +841,7 @@
       startBtn,
       pauseBtn,
       stopBtn,
+      lastTaskBox,
       statusBox,
       logBox,
     };
@@ -774,6 +851,34 @@
     STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 === true;
 
     renderPresetSelect();
+    if (settings.promptText) {
+      STATE.ui.promptBox.value = settings.promptText;
+    }
+
+    // Restore persisted uploaded files/paths, output folder handle, and last task info
+    const [savedSources, savedOutHandle, lastTask] = await Promise.all([
+      idbGet('saved_sources'),
+      idbGet('saved_output_handle'),
+      loadLastTaskInfo(),
+    ]);
+    if (Array.isArray(savedSources) && savedSources.length) {
+      STATE.sources = savedSources;
+      renderSources();
+    }
+    if (savedOutHandle) {
+      STATE.outputDirHandle = savedOutHandle;
+      const perm = await savedOutHandle.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt');
+      STATE.ui.outDirLabel.textContent = perm === 'granted'
+        ? `📂 ${savedOutHandle.name}`
+        : `📂 ${savedOutHandle.name} (点开始时自动恢复授权)`;
+    }
+    if (lastTask) {
+      renderLastTaskInfo(lastTask);
+      if (lastTask.logs) {
+        STATE.ui.logBox.textContent = `${lastTask.logs}\n`;
+        STATE.ui.logBox.scrollTop = STATE.ui.logBox.scrollHeight;
+      }
+    }
 
     panel.querySelector('#gbb-toggle').onclick = () => {
       panel.classList.toggle('collapsed');
@@ -793,9 +898,10 @@
 
     STATE.ui.presetSelect.onchange = () => {
       STATE.activePresetId = STATE.ui.presetSelect.value;
-      saveSettings({ activePresetId: STATE.activePresetId });
+      saveSettings({ activePresetId: STATE.activePresetId, promptText: '' });
       renderPresetSelect();
     };
+    STATE.ui.promptBox.oninput = () => saveSettings({ promptText: STATE.ui.promptBox.value });
 
     panel.querySelector('#gbb-preset-save').onclick = async () => {
       const p = STATE.presets.find((x) => x.id === STATE.activePresetId);
@@ -860,7 +966,6 @@
     };
 
     STATE.ui.startBtn.onclick = runQueue;
-    convertPngBtn.onclick = batchConvertLocalToPng;
     STATE.ui.pauseBtn.onclick = () => {
       STATE.paused = !STATE.paused;
       updateControlButtons();
