@@ -16,6 +16,7 @@
     presets: [],
     activePresetId: '',
     queue: [],
+    failedTasks: [], // [{ id, file, baseName, prompt, targetFilename, error, failedAt }]
     running: false,
     paused: false,
     stopRequested: false,
@@ -568,6 +569,80 @@
     return tasks;
   }
 
+  async function persistFailedTasks() {
+    await idbSet('saved_failed_tasks', STATE.failedTasks);
+    updateControlButtons();
+  }
+
+  function isNonRetryableError(err) {
+    const msg = String(err && err.message ? err.message : err || '').toLowerCase();
+    return /(quota|429|limit|上限|安全|safety|policy|手动停止|权限未授予)/i.test(msg);
+  }
+
+  async function clearComposerAndAttachments() {
+    try {
+      setComposerText('');
+    } catch {
+      // ignore if composer temporarily unavailable
+    }
+    const previews = findAttachmentPreviews();
+    for (const img of previews) {
+      let node = img;
+      for (let d = 0; node && d < 5; d += 1, node = node.parentElement) {
+        const btns = Array.from(node.querySelectorAll('button,[role="button"]')).filter((b) => visible(b) && !insidePanel(b));
+        const rm = btns.find((b) => /(移除|删除|取消|close|remove|delete|clear|×|✕)/i.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')));
+        if (rm) {
+          rm.click();
+          await sleep(250);
+          break;
+        }
+      }
+    }
+    const input = findFileInput();
+    if (input) {
+      try {
+        input.value = '';
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function executeSingleTaskWithRetry(task, enforce3x2) {
+    const maxAttempts = 3;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (STATE.stopRequested) throw new Error('任务已手动停止');
+      try {
+        if (attempt > 1) {
+          await clearComposerAndAttachments();
+          await sleep(400);
+        }
+        const before = snapshotImages();
+        await attachSingleFile(task.file);
+        setComposerText(task.prompt);
+        await sleep(300);
+
+        await waitAndClickSend(18000);
+
+        const newUrls = await waitForReplyImages(before);
+        const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
+        const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
+        await writeBlobToOutputDir(task.targetFilename, finalBlob);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (STATE.stopRequested || isNonRetryableError(err) || attempt >= maxAttempts) {
+          throw err;
+        }
+        const backoffMs = attempt === 1 ? 4000 : 9000;
+        log(`[重试 ${attempt}/${maxAttempts - 1}] ${task.targetFilename} (${backoffMs / 1000}s后): ${err.message}`);
+        await sleep(backoffMs);
+      }
+    }
+    throw lastErr || new Error('未知错误');
+  }
+
   async function runQueue() {
     if (STATE.outputDirHandle) {
       const ok = await ensureOutputPermission();
@@ -583,6 +658,10 @@
       return;
     }
 
+    // Starting a fresh batch clears previous failed queue
+    STATE.failedTasks = [];
+    await persistFailedTasks();
+
     STATE.running = true;
     STATE.paused = false;
     STATE.stopRequested = false;
@@ -594,6 +673,7 @@
     let doneCount = 0;
     let skipCount = 0;
     let errCount = 0;
+    let consecutiveFailures = 0;
     let lastFile = '';
     const startedAt = new Date().toLocaleString();
 
@@ -627,45 +707,41 @@
 
       if (skipExisting && (await fileExistsInOutputDir(task.targetFilename))) {
         skipCount += 1;
+        consecutiveFailures = 0;
         lastFile = task.targetFilename;
         log(`[跳过] ${task.targetFilename} 已存在`);
         syncLastTask(`跳过 ${idx + 1}/${total}`);
         continue;
       }
 
-      let succeeded = false;
-      let lastErr = null;
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await executeSingleTaskWithRetry(task, enforce3x2);
+        doneCount += 1;
+        consecutiveFailures = 0;
+        lastFile = task.targetFilename;
+        log(`[完成] ${task.targetFilename}`);
+      } catch (err) {
         if (STATE.stopRequested) break;
-        try {
-          const before = snapshotImages();
-          await attachSingleFile(task.file);
-          setComposerText(task.prompt);
-          await sleep(300);
-
-          await waitAndClickSend(18000);
-
-          const newUrls = await waitForReplyImages(before);
-          const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
-          const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
-          await writeBlobToOutputDir(task.targetFilename, finalBlob);
-
-          doneCount += 1;
-          lastFile = task.targetFilename;
-          log(`[完成] ${task.targetFilename}`);
-          succeeded = true;
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (attempt < 2 && !STATE.stopRequested) {
-            log(`[重试 ${attempt}/1] ${task.targetFilename}: ${err.message}`);
-            await sleep(3500);
-          }
-        }
-      }
-      if (!succeeded && !STATE.stopRequested) {
         errCount += 1;
-        log(`[失败] ${task.targetFilename}: ${lastErr ? lastErr.message : '未知错误'}`);
+        consecutiveFailures += 1;
+        log(`[失败] ${task.targetFilename}: ${err.message}`);
+        STATE.failedTasks.push({
+          id: `fail-${Date.now()}-${idx}`,
+          file: task.file,
+          baseName: task.baseName,
+          prompt: task.prompt,
+          targetFilename: task.targetFilename,
+          error: err.message,
+          failedAt: new Date().toTimeString().slice(0, 8),
+        });
+        await persistFailedTasks();
+
+        if (consecutiveFailures >= 3 && idx < total - 1) {
+          STATE.paused = true;
+          updateControlButtons();
+          setStatus('连续失败 3 次已自动暂停，请检查 Gemini 页面状态后点「继续」', 'warn');
+          log('[熔断暂停] 连续失败 3 次，等待恢复后点继续...');
+        }
       }
       syncLastTask(`进度 ${idx + 1}/${total}`);
 
@@ -678,6 +754,74 @@
     const finalStatus = `全部结束：成功 ${doneCount} · 跳过 ${skipCount} · 失败 ${errCount}`;
     setStatus(finalStatus, errCount ? 'warn' : 'ok');
     syncLastTask(finalStatus);
+  }
+
+  async function runFailedTasks() {
+    if (!STATE.failedTasks.length) {
+      setStatus('当前没有失败任务需要重跑', 'ok');
+      return;
+    }
+    if (!STATE.outputDirHandle) {
+      setStatus('请先选择输出文件夹', 'error');
+      return;
+    }
+    const ok = await ensureOutputPermission();
+    if (!ok) {
+      setStatus('输出目录写入权限未授予，请重新选择输出文件夹', 'error');
+      return;
+    }
+
+    const batch = [...STATE.failedTasks];
+    const enforce3x2 = STATE.ui.enforce3x2Chk.checked;
+    STATE.running = true;
+    STATE.paused = false;
+    STATE.stopRequested = false;
+    updateControlButtons();
+
+    await clearComposerAndAttachments();
+    let fixedCount = 0;
+    let consecutiveFailures = 0;
+    log(`开始重跑失败项：共 ${batch.length} 条（锁定原文件名）`);
+
+    for (let i = 0; i < batch.length; i += 1) {
+      if (STATE.stopRequested) break;
+      while (STATE.paused && !STATE.stopRequested) {
+        await sleep(400);
+      }
+      if (STATE.stopRequested) break;
+
+      const item = batch[i];
+      setStatus(`重跑失败 ${i + 1}/${batch.length} · ${item.targetFilename}`, 'ok');
+      try {
+        await executeSingleTaskWithRetry(item, enforce3x2);
+        fixedCount += 1;
+        consecutiveFailures = 0;
+        STATE.failedTasks = STATE.failedTasks.filter((f) => f.id !== item.id);
+        await persistFailedTasks();
+        log(`[重跑成功] ${item.targetFilename}`);
+      } catch (err) {
+        if (STATE.stopRequested) break;
+        consecutiveFailures += 1;
+        const target = STATE.failedTasks.find((f) => f.id === item.id);
+        if (target) {
+          target.error = err.message;
+          target.failedAt = new Date().toTimeString().slice(0, 8);
+          await persistFailedTasks();
+        }
+        log(`[重跑仍失败] ${item.targetFilename}: ${err.message}`);
+        if (consecutiveFailures >= 3 && i < batch.length - 1) {
+          STATE.paused = true;
+          updateControlButtons();
+          setStatus('重跑连续失败 3 次已自动暂停，请检查页面状态后点「继续」', 'warn');
+        }
+      }
+      await sleep(1200);
+    }
+
+    STATE.running = false;
+    STATE.paused = false;
+    updateControlButtons();
+    setStatus(`失败项重跑结束：成功补回 ${fixedCount} 条，剩余失败 ${STATE.failedTasks.length} 条`, STATE.failedTasks.length ? 'warn' : 'ok');
   }
 
   // ---------- UI Construction ----------
@@ -760,11 +904,20 @@
   }
 
   function updateControlButtons() {
-    const { startBtn, pauseBtn, stopBtn } = STATE.ui;
+    if (!STATE.ui) return;
+    const { startBtn, pauseBtn, stopBtn, retryFailedBtn, clearFailedBtn } = STATE.ui;
+    const failCount = STATE.failedTasks.length;
     startBtn.disabled = STATE.running;
     pauseBtn.disabled = !STATE.running;
     pauseBtn.textContent = STATE.paused ? '继续' : '暂停';
     stopBtn.disabled = !STATE.running;
+    if (retryFailedBtn) {
+      retryFailedBtn.disabled = STATE.running || failCount === 0;
+      retryFailedBtn.textContent = `重跑失败项 (${failCount})`;
+    }
+    if (clearFailedBtn) {
+      clearFailedBtn.disabled = STATE.running || failCount === 0;
+    }
   }
 
   function makeDraggable(panel, handle) {
@@ -847,6 +1000,8 @@
     const startBtn = el('button', { className: 'gbb-btn primary', id: 'gbb-start', style: 'flex:1', text: '开始批量生成' });
     const pauseBtn = el('button', { className: 'gbb-btn', id: 'gbb-pause', disabled: true, text: '暂停' });
     const stopBtn = el('button', { className: 'gbb-btn danger', id: 'gbb-stop', disabled: true, text: '停止' });
+    const retryFailedBtn = el('button', { className: 'gbb-btn', id: 'gbb-retry-failed', style: 'flex:1', disabled: true, text: '重跑失败项 (0)' });
+    const clearFailedBtn = el('button', { className: 'gbb-btn small danger', id: 'gbb-clear-failed', disabled: true, text: '清空失败' });
     const lastTaskBox = el('div', { className: 'gbb-last-task', id: 'gbb-last-task', style: 'display:none' });
     const statusBox = el('div', { className: 'gbb-status', id: 'gbb-status', text: '就绪：添加文件夹并选择输出目录后即可开跑' });
     const logBox = el('div', { className: 'gbb-log', id: 'gbb-log' });
@@ -882,6 +1037,7 @@
         el('div', { className: 'gbb-row' }, exportBtn, importBtn, importInput)
       ),
       el('div', { className: 'gbb-row' }, startBtn, pauseBtn, stopBtn),
+      el('div', { className: 'gbb-row' }, retryFailedBtn, clearFailedBtn),
       lastTaskBox,
       statusBox,
       logBox
@@ -906,6 +1062,8 @@
       startBtn,
       pauseBtn,
       stopBtn,
+      retryFailedBtn,
+      clearFailedBtn,
       lastTaskBox,
       statusBox,
       logBox,
@@ -922,11 +1080,16 @@
     }
 
     // Restore persisted uploaded files/paths, output folder handle, and last task info
-    const [savedSources, savedOutHandle, lastTask] = await Promise.all([
+    const [savedSources, savedOutHandle, lastTask, savedFailed] = await Promise.all([
       idbGet('saved_sources'),
       idbGet('saved_output_handle'),
       loadLastTaskInfo(),
+      idbGet('saved_failed_tasks'),
     ]);
+    if (Array.isArray(savedFailed) && savedFailed.length) {
+      STATE.failedTasks = savedFailed;
+    }
+    updateControlButtons();
     if (Array.isArray(savedSources) && savedSources.length) {
       STATE.sources = savedSources;
       renderSources();
@@ -1033,6 +1196,12 @@
     };
 
     STATE.ui.startBtn.onclick = runQueue;
+    retryFailedBtn.onclick = runFailedTasks;
+    clearFailedBtn.onclick = async () => {
+      STATE.failedTasks = [];
+      await persistFailedTasks();
+      setStatus('已清空失败记录', 'ok');
+    };
     STATE.ui.pauseBtn.onclick = () => {
       STATE.paused = !STATE.paused;
       updateControlButtons();
