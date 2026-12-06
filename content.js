@@ -569,6 +569,80 @@
     return tasks;
   }
 
+  function recoverFailedTasksFromLogs(lastTask) {
+    if (!lastTask || !lastTask.logs || !STATE.sources.length) return [];
+    const allImages = STATE.sources.flatMap((s) => s.files);
+    const prompts = (STATE.ui?.promptBox?.value || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!allImages.length || !prompts.length) return [];
+
+    // Parse lines like: [22:40:22] [失败] 27.png: Gemini 未返回图片
+    const failedLines = lastTask.logs.split('\n')
+      .map((line) => line.match(/\[失败\]\s+([^\s:]+\.png):\s*(.+)$/))
+      .filter(Boolean);
+    if (!failedLines.length) return [];
+
+    // Infer numeric startOffset if logs have [完成]/[跳过]/[失败] N.png
+    const allNumMatches = [...lastTask.logs.matchAll(/\[(?:完成|跳过|失败)\]\s+(\d+)\.png/g)]
+      .map((m) => parseInt(m[1], 10));
+    const minLogNum = allNumMatches.length ? Math.min(...allNumMatches) : 1;
+    const totalTasks = allImages.length * prompts.length;
+    const inferredOffset = minLogNum > totalTasks ? minLogNum - 1 : 0;
+
+    const recovered = [];
+    const seen = new Set();
+    for (const m of failedLines) {
+      const targetFilename = m[1];
+      const errMsg = m[2].trim();
+      if (seen.has(targetFilename)) continue;
+      seen.add(targetFilename);
+
+      let matchedImg = null;
+      let matchedPrompt = prompts[0];
+      const stem = stripExt(targetFilename);
+
+      // 1) Try {name}-{i} or {name}
+      const varMatch = stem.match(/^(.+)-(\d+)$/);
+      if (varMatch) {
+        const [, namePart, varIdxStr] = varMatch;
+        const pIdx = parseInt(varIdxStr, 10) - 1;
+        matchedImg = allImages.find((im) => im.baseName === namePart) || null;
+        if (pIdx >= 0 && pIdx < prompts.length) matchedPrompt = prompts[pIdx];
+      }
+      if (!matchedImg) {
+        matchedImg = allImages.find((im) => im.baseName === stem) || null;
+      }
+      // 2) Try pure numeric {index}
+      if (!matchedImg && /^\d+$/.test(stem)) {
+        const globalNum = parseInt(stem, 10);
+        const zeroBased = (globalNum - 1 - inferredOffset);
+        const imgIdx = Math.floor(zeroBased / prompts.length);
+        const pIdx = ((zeroBased % prompts.length) + prompts.length) % prompts.length;
+        if (imgIdx >= 0 && imgIdx < allImages.length) {
+          matchedImg = allImages[imgIdx];
+          matchedPrompt = prompts[pIdx] || prompts[0];
+        } else if (globalNum - 1 >= 0 && globalNum - 1 < allImages.length) {
+          matchedImg = allImages[globalNum - 1];
+        }
+      }
+
+      if (matchedImg) {
+        recovered.push({
+          id: `fail-rec-${Date.now()}-${recovered.length}`,
+          file: matchedImg.file,
+          baseName: matchedImg.baseName,
+          prompt: matchedPrompt,
+          targetFilename,
+          error: errMsg,
+          failedAt: '历史记录恢复',
+        });
+      }
+    }
+    return recovered;
+  }
+
   async function persistFailedTasks() {
     await idbSet('saved_failed_tasks', STATE.failedTasks);
     updateControlButtons();
@@ -1106,6 +1180,13 @@
       if (lastTask.logs) {
         STATE.ui.logBox.textContent = `${lastTask.logs}\n`;
         STATE.ui.logBox.scrollTop = STATE.ui.logBox.scrollHeight;
+      }
+      if (!STATE.failedTasks.length) {
+        const recovered = recoverFailedTasksFromLogs(lastTask);
+        if (recovered.length) {
+          STATE.failedTasks = recovered;
+          await persistFailedTasks();
+        }
       }
     }
 
