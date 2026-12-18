@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Gemini Banana Batch Studio",
-  "version": "1.2.4",
-  "description": "Multi-folder 1-by-1 image-to-image batch runner for Gemini Web with custom prompt presets, exact 3:2 PNG conversion, and direct folder output.",
+  "version": "1.2.7",
+  "description": "Multi-folder 1-by-1 or multi-image (up to 5 per turn) batch runner for Gemini Web with custom prompt presets, exact 3:2 PNG conversion, and direct folder output.",
   "permissions": [
     "storage"
   ],
@@ -12,7 +12,8 @@
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://*.googleusercontent.com/*",
-    "https://*.ggpht.com/*"
+    "https://*.ggpht.com/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

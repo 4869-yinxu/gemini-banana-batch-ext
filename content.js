@@ -366,7 +366,8 @@
     });
   }
 
-  async function attachSingleFile(file) {
+  async function attachFiles(files) {
+    const fileList = Array.isArray(files) ? files : [files];
     // Close any accidentally opened image preview lightbox first
     if (document.querySelector('[aria-label*="close" i][role="button"], .image-viewer, .lightbox')) {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
@@ -374,7 +375,9 @@
     }
 
     const dt = new DataTransfer();
-    dt.items.add(file);
+    for (const file of fileList) {
+      dt.items.add(file);
+    }
 
     const input = findFileInput();
     if (input) {
@@ -395,12 +398,13 @@
       composer.dispatchEvent(ev);
     }
 
-    // Wait for upload preview thumbnail
+    // Wait for upload preview thumbnails for all attached files
+    const waitMs = 12000 + Math.max(0, fileList.length - 1) * 4000;
     const start = Date.now();
-    while (Date.now() - start < 12000) {
+    while (Date.now() - start < waitMs) {
       const previews = findAttachmentPreviews().filter((i) => i.naturalWidth > 0);
-      if (previews.length >= 1) {
-        await sleep(700);
+      if (previews.length >= fileList.length) {
+        await sleep(700 + Math.max(0, fileList.length - 1) * 200);
         return;
       }
       await sleep(250);
@@ -448,11 +452,19 @@
   function isGeminiBusy() {
     const buttons = Array.from(document.querySelectorAll('button')).filter((b) => visible(b) && !insidePanel(b));
     const re = /(停止|stop|取消|cancel|中断|终止|生成中|正在生成)/i;
-    return buttons.some((b) => re.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')));
+    if (buttons.some((b) => re.test([b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ')))) {
+      return true;
+    }
+    const spinners = Array.from(document.querySelectorAll('mat-progress-spinner, [role="progressbar"], .image-generation-placeholder')).filter((el) => visible(el) && !insidePanel(el));
+    return spinners.length > 0;
   }
 
   function isUserUploadedImg(img) {
     if (!img) return false;
+    // Images inside a model response / generated-image container are never user uploads
+    if (img.closest('generated-image, single-image, model-response, [data-message-author-role="model"]')) {
+      return false;
+    }
     // Never treat the user's own uploaded image in user-query or composer preview as a generated output
     if (img.closest('user-query, user-query-content, [data-message-author-role="user"], .user-query-container, .query-content, .file-preview, .attachment-preview')) {
       return true;
@@ -464,12 +476,18 @@
 
   function getGeneratedImages() {
     return Array.from(document.querySelectorAll('img')).filter((img) => {
-      if (!visible(img) || insidePanel(img)) return false;
+      if (insidePanel(img)) return false;
       if (isUserUploadedImg(img)) return false;
+      const src = img.currentSrc || img.src || '';
+      if (!src) return false;
+      const inModel = !!img.closest('generated-image, single-image, model-response, [data-message-author-role="model"]');
+      const style = window.getComputedStyle(img);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
       const r = img.getBoundingClientRect();
-      if (r.width < 140 || r.height < 140) return false;
-      if (!img.complete || (img.naturalWidth > 0 && img.naturalWidth < 128)) return false;
-      return !!(img.currentSrc || img.src);
+      if (r.width < 80 || r.height < 80) return false;
+      if (!img.complete) return false;
+      if (img.naturalWidth > 0 && img.naturalWidth < 128) return false;
+      return inModel || (r.width >= 120 && r.height >= 120);
     });
   }
 
@@ -504,10 +522,11 @@
       .filter((src) => !beforeSet.has(src));
   }
 
-  async function waitForReplyImages(beforeSnap) {
+  async function waitForReplyImages(beforeSnap, expectedCount = 1) {
     const start = Date.now();
     let sawBusy = false;
     let lastFoundAt = 0;
+    let lastCount = 0;
 
     while (Date.now() - start < TIMEOUT_MS) {
       if (STATE.stopRequested) throw new Error('任务已手动停止');
@@ -521,23 +540,43 @@
 
       const imgs = newImagesSince(beforeSnap);
       if (imgs.length > 0) {
-        if (!lastFoundAt) lastFoundAt = Date.now();
-        // Wait briefly for full image load + busy state to clear
-        if (!busy && Date.now() - lastFoundAt > 1800) {
+        if (imgs.length !== lastCount) {
+          lastCount = imgs.length;
+          lastFoundAt = Date.now();
+        }
+        // Return once expected count is reached and settled, or after extra grace wait if Gemini returned fewer images
+        const settledMs = imgs.length >= expectedCount ? 1800 : 6500;
+        if (!busy && Date.now() - lastFoundAt > settledMs) {
           return imgs;
         }
-      } else if (sawBusy && !busy && Date.now() - start > 10000) {
-        // Gemini sometimes briefly drops busy state right before rendering the image; wait up to 4.5s
-        for (let g = 0; g < 9; g += 1) {
-          await sleep(500);
+      } else if (sawBusy && !busy && Date.now() - start > 15000) {
+        // Multi-image turns take longer; wait up to 45s (15s for 1 image) before assuming no image will render
+        const graceSteps = expectedCount > 1 ? 45 : 15;
+        for (let g = 0; g < graceSteps; g += 1) {
+          await sleep(1000);
+          if (STATE.stopRequested) throw new Error('任务已手动停止');
           const qm = checkQuotaExceededReply(beforeSnap.modelCount || 0);
           if (qm) throw new Error(`QUOTA_LIMIT: ${qm}`);
           const retryCheck = newImagesSince(beforeSnap);
-          if (retryCheck.length > 0) return retryCheck;
+          if (retryCheck.length > 0) {
+            lastCount = retryCheck.length;
+            lastFoundAt = Date.now();
+            break;
+          }
           if (isGeminiBusy()) break;
         }
-        if (!isGeminiBusy()) {
-          throw new Error('Gemini 未返回图片（可能触发文本回复或风控）');
+        if (lastCount === 0 && !isGeminiBusy()) {
+          const models = getModelResponses();
+          const lastModel = models.length ? models[models.length - 1] : null;
+          const lastText = lastModel ? (lastModel.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+          const diagImgs = lastModel
+            ? Array.from(lastModel.querySelectorAll('img')).map((im) => {
+                const r = im.getBoundingClientRect();
+                const s = (im.currentSrc || im.src || '').slice(0, 24);
+                return `${Math.round(r.width)}x${Math.round(r.height)}(nat:${im.naturalWidth},ok:${im.complete},${s})`;
+              }).slice(0, 4).join('; ')
+            : 'no-model-el';
+          throw new Error(lastText ? `Gemini 未返回图片（回复: ${lastText} | img:${diagImgs}）` : `Gemini 未返回图片（img:${diagImgs}）`);
         }
       }
       await sleep(POLL_MS);
@@ -575,6 +614,7 @@
 
     const autoContinue = STATE.ui.autoContinueChk.checked && tpl.includes('{index}');
     const startOffset = autoContinue ? await getMaxNumberInOutputDir() : 0;
+    const doneKeysSet = new Set((await idbGet(`done_keys_${STATE.outputDirHandle.name}`)) || []);
 
     const tasks = [];
     const usedNames = new Set();
@@ -600,6 +640,8 @@
           id: globalIdx,
           file: imgItem.file,
           baseName: imgItem.baseName,
+          sourceKey: `${imgItem.folderName}/${imgItem.relPath || imgItem.baseName}::${k}`,
+          alreadyDone: doneKeysSet.has(`${imgItem.folderName}/${imgItem.relPath || imgItem.baseName}::${k}`),
           prompt: prompts[k],
           targetFilename,
         });
@@ -727,7 +769,27 @@
     }
   }
 
-  async function executeSingleTaskWithRetry(task, enforce3x2) {
+  function buildMultiImagePrompt(basePrompt, count, forceLightBg = false) {
+    let promptText = String(basePrompt || '');
+    if (forceLightBg) {
+      promptText += '\n[LIGHT BACKGROUND CONSTRAINT]: Strictly use a clean, bright, high-key light background (Value >= 65%, such as warm cream, oatmeal, off-white, soft sand, or pale sky tint). NEVER use dark black, charcoal, muddy brown, or dark hunter green backgrounds.';
+    }
+    if (count <= 1) return promptText;
+    const adapted = promptText
+      .replace(/\bthis reference image\b/gi, 'each respective attached reference image')
+      .replace(/\bthis image\b/gi, 'each respective attached image');
+    return [
+      `[BATCH TASK: ${count} SEPARATE IMAGES ATTACHED]`,
+      `I have attached ${count} separate reference images (Image 1 to Image ${count}) in order.`,
+      `Process EACH image INDIVIDUALLY and IN EXACT ORDER (Image 1 -> Output 1, ..., Image ${count} -> Output ${count}).`,
+      `STRICT RULE: Output ${count} SEPARATE standalone generated images (one per attached image). NEVER merge, collage, or grid multiple images into one picture.`,
+      `Apply the following instruction independently to each of the ${count} images:`,
+      adapted,
+    ].join('\n');
+  }
+
+  async function executeBatchWithRetry(taskGroup, enforce3x2) {
+    const group = Array.isArray(taskGroup) ? taskGroup : [taskGroup];
     const maxAttempts = 3;
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -738,28 +800,42 @@
           await sleep(400);
         }
         const before = snapshotImages();
-        await attachSingleFile(task.file);
-        setComposerText(task.prompt);
+        await attachFiles(group.map((t) => t.file));
+        const finalPrompt = buildMultiImagePrompt(group[0].prompt, group.length, !!STATE.ui.forceLightBgChk?.checked);
+        setComposerText(finalPrompt);
         await sleep(300);
 
         await waitAndClickSend(18000);
 
-        const newUrls = await waitForReplyImages(before);
-        const rawBlob = await fetchImageBlob(newUrls[newUrls.length - 1]);
-        const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
-        await writeBlobToOutputDir(task.targetFilename, finalBlob);
-        return;
+        const newUrls = await waitForReplyImages(before, group.length);
+        const saveCount = Math.min(newUrls.length, group.length);
+        const saved = [];
+        for (let i = 0; i < saveCount; i += 1) {
+          const rawBlob = await fetchImageBlob(newUrls[i]);
+          const finalBlob = enforce3x2 ? await convertBlobToExact3x2Png(rawBlob) : rawBlob;
+          await writeBlobToOutputDir(group[i].targetFilename, finalBlob);
+          saved.push(group[i]);
+        }
+        return {
+          saved,
+          missing: group.slice(saveCount),
+        };
       } catch (err) {
         lastErr = err;
         if (STATE.stopRequested || isNonRetryableError(err) || attempt >= maxAttempts) {
           throw err;
         }
         const backoffMs = attempt === 1 ? 4000 : 9000;
-        log(`[重试 ${attempt}/${maxAttempts - 1}] ${task.targetFilename} (${backoffMs / 1000}s后): ${err.message}`);
+        const names = group.map((t) => t.targetFilename).join(', ');
+        log(`[重试 ${attempt}/${maxAttempts - 1}] ${names} (${backoffMs / 1000}s后): ${err.message}`);
         await sleep(backoffMs);
       }
     }
     throw lastErr || new Error('未知错误');
+  }
+
+  async function executeSingleTaskWithRetry(task, enforce3x2) {
+    return executeBatchWithRetry([task], enforce3x2);
   }
 
   async function runQueue() {
@@ -788,10 +864,13 @@
 
     const skipExisting = STATE.ui.skipExistingChk.checked;
     const enforce3x2 = STATE.ui.enforce3x2Chk.checked;
+    const autoContinue = STATE.ui.autoContinueChk.checked && (STATE.ui.namingInput.value.trim() || '{name}-{i}').includes('{index}');
+    const batchSize = Math.max(1, Math.min(5, Number(STATE.ui.batchSizeSelect?.value || 3)));
     const total = STATE.queue.length;
     let doneCount = 0;
     let skipCount = 0;
     let errCount = 0;
+    let processedCount = 0;
     let consecutiveFailures = 0;
     let lastFile = '';
     const startedAt = new Date().toLocaleString();
@@ -811,48 +890,116 @@
       });
     };
 
-    log(`开始任务：共 ${total} 条（1图×逐条提示词连续运行）`);
-    syncLastTask(`运行中 0/${total}`);
-
+    // Pre-filter skipped files, then group up to batchSize tasks sharing the same prompt
+    const pendingTasks = [];
     for (let idx = 0; idx < total; idx += 1) {
+      const t = STATE.queue[idx];
+      if (skipExisting && ((autoContinue && t.alreadyDone) || (await fileExistsInOutputDir(t.targetFilename)))) {
+        skipCount += 1;
+        processedCount += 1;
+        lastFile = t.targetFilename;
+        log(`[跳过] ${t.targetFilename} 已存在`);
+      } else {
+        pendingTasks.push(t);
+      }
+    }
+
+    // Group tasks by N-image window + prompt when batchSize > 1; keep exact queue order when batchSize === 1
+    const groups = [];
+    if (batchSize <= 1) {
+      for (const t of pendingTasks) groups.push([t]);
+    } else {
+      const fileOrder = new Map();
+      for (const t of pendingTasks) {
+        if (!fileOrder.has(t.file)) fileOrder.set(t.file, fileOrder.size);
+      }
+      const windowBuckets = new Map();
+      for (const t of pendingTasks) {
+        const wIdx = Math.floor(fileOrder.get(t.file) / batchSize);
+        if (!windowBuckets.has(wIdx)) windowBuckets.set(wIdx, new Map());
+        const pMap = windowBuckets.get(wIdx);
+        if (!pMap.has(t.prompt)) pMap.set(t.prompt, []);
+        pMap.get(t.prompt).push(t);
+      }
+      for (const pMap of windowBuckets.values()) {
+        for (const bucket of pMap.values()) {
+          let cur = [];
+          for (const t of bucket) {
+            if (cur.length >= batchSize || cur.some((x) => x.file === t.file)) {
+              groups.push(cur);
+              cur = [];
+            }
+            cur.push(t);
+          }
+          if (cur.length) groups.push(cur);
+        }
+      }
+    }
+
+    log(`开始任务：共 ${total} 条（单次传 ${batchSize} 张 · 分 ${groups.length} 批运行）`);
+    syncLastTask(`运行中 ${processedCount}/${total}`);
+
+    for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
       if (STATE.stopRequested) break;
       while (STATE.paused && !STATE.stopRequested) {
         await sleep(400);
       }
       if (STATE.stopRequested) break;
 
-      const task = STATE.queue[idx];
-      setStatus(`进度 ${idx + 1}/${total} · 处理 ${task.targetFilename}`, 'ok');
-
-      if (skipExisting && (await fileExistsInOutputDir(task.targetFilename))) {
-        skipCount += 1;
-        consecutiveFailures = 0;
-        lastFile = task.targetFilename;
-        log(`[跳过] ${task.targetFilename} 已存在`);
-        syncLastTask(`跳过 ${idx + 1}/${total}`);
-        continue;
-      }
+      const group = groups[gIdx];
+      const namesLabel = group.map((t) => t.targetFilename).join(', ');
+      setStatus(`进度 ${processedCount + 1}/${total} · 处理 ${namesLabel}`, 'ok');
 
       try {
-        await executeSingleTaskWithRetry(task, enforce3x2);
-        doneCount += 1;
+        const res = await executeBatchWithRetry(group, enforce3x2);
+        const doneKeyName = STATE.outputDirHandle ? `done_keys_${STATE.outputDirHandle.name}` : '';
+        const curDoneKeys = doneKeyName ? new Set((await idbGet(doneKeyName)) || []) : null;
+        for (const t of res.saved) {
+          doneCount += 1;
+          processedCount += 1;
+          lastFile = t.targetFilename;
+          if (curDoneKeys && t.sourceKey) curDoneKeys.add(t.sourceKey);
+          log(`[完成] ${t.targetFilename}`);
+        }
+        if (doneKeyName && curDoneKeys) {
+          await idbSet(doneKeyName, Array.from(curDoneKeys));
+        }
+        if (res.missing.length) {
+          for (const m of res.missing) {
+            errCount += 1;
+            processedCount += 1;
+            const msg = `批量返回数量不足（同批仅返回 ${res.saved.length}/${group.length} 张）`;
+            log(`[失败] ${m.targetFilename}: ${msg}`);
+            STATE.failedTasks.push({
+              id: `fail-${Date.now()}-${m.id}`,
+              file: m.file,
+              baseName: m.baseName,
+              prompt: m.prompt,
+              targetFilename: m.targetFilename,
+              error: msg,
+              failedAt: new Date().toTimeString().slice(0, 8),
+            });
+          }
+          await persistFailedTasks();
+        }
         consecutiveFailures = 0;
-        lastFile = task.targetFilename;
-        log(`[完成] ${task.targetFilename}`);
       } catch (err) {
         if (STATE.stopRequested) break;
-        errCount += 1;
         consecutiveFailures += 1;
-        log(`[失败] ${task.targetFilename}: ${err.message}`);
-        STATE.failedTasks.push({
-          id: `fail-${Date.now()}-${idx}`,
-          file: task.file,
-          baseName: task.baseName,
-          prompt: task.prompt,
-          targetFilename: task.targetFilename,
-          error: err.message,
-          failedAt: new Date().toTimeString().slice(0, 8),
-        });
+        for (const t of group) {
+          errCount += 1;
+          processedCount += 1;
+          log(`[失败] ${t.targetFilename}: ${err.message}`);
+          STATE.failedTasks.push({
+            id: `fail-${Date.now()}-${t.id}`,
+            file: t.file,
+            baseName: t.baseName,
+            prompt: t.prompt,
+            targetFilename: t.targetFilename,
+            error: err.message,
+            failedAt: new Date().toTimeString().slice(0, 8),
+          });
+        }
         await persistFailedTasks();
 
         if (isQuotaLimitError(err)) {
@@ -860,14 +1007,14 @@
           updateControlButtons();
           setStatus('Gemini 网页端生图额度已达上限，已自动暂停！', 'error');
           log('[额度耗尽自动暂停] 停止继续上传，请等额度重置或换号后点「重跑失败项」');
-        } else if (consecutiveFailures >= 3 && idx < total - 1) {
+        } else if (consecutiveFailures >= 3 && gIdx < groups.length - 1) {
           STATE.paused = true;
           updateControlButtons();
           setStatus('连续失败 3 次已自动暂停，请检查 Gemini 页面状态后点「继续」', 'warn');
           log('[熔断暂停] 连续失败 3 次，等待恢复后点继续...');
         }
       }
-      syncLastTask(`进度 ${idx + 1}/${total}`);
+      syncLastTask(`进度 ${processedCount}/${total}`);
 
       await sleep(1200);
     }
@@ -1135,6 +1282,14 @@
     const skipExistingChk = el('input', { type: 'checkbox', id: 'gbb-skip-existing', checked: true });
     const autoContinueChk = el('input', { type: 'checkbox', id: 'gbb-auto-continue', checked: true });
     const enforce3x2Chk = el('input', { type: 'checkbox', id: 'gbb-enforce-3x2', checked: false });
+    const forceLightBgChk = el('input', { type: 'checkbox', id: 'gbb-light-bg', checked: true });
+    const batchSizeSelect = el('select', { className: 'gbb-select', id: 'gbb-batch-size', style: 'width:auto;min-width:110px' },
+      el('option', { value: '1', text: '1 张/次 (逐图稳)' }),
+      el('option', { value: '2', text: '2 张/次' }),
+      el('option', { value: '3', text: '3 张/次 (省额)' }),
+      el('option', { value: '4', text: '4 张/次' }),
+      el('option', { value: '5', text: '5 张/次' })
+    );
 
     const presetSelect = el('select', { className: 'gbb-select', id: 'gbb-preset-select' });
     const presetSaveBtn = el('button', { className: 'gbb-btn small', id: 'gbb-preset-save', text: '保存' });
@@ -1177,6 +1332,11 @@
           el('label', { className: 'gbb-check' }, skipExistingChk, ' 跳过已存在文件'),
           el('label', { className: 'gbb-check' }, autoContinueChk, ' 流水号顺延目录最大号'),
           el('label', { className: 'gbb-check' }, enforce3x2Chk, ' 微调对齐 3:2 (不裁主图)')
+        ),
+        el('div', { className: 'gbb-row' },
+          el('span', { style: 'font-size:12px;color:#9ca3af', text: '单次传图数:' }),
+          batchSizeSelect,
+          el('label', { className: 'gbb-check', style: 'margin-left:8px' }, forceLightBgChk, ' ☀️ 锁死浅色干净底盘')
         )
       ),
       el('div', { className: 'gbb-section' },
@@ -1206,6 +1366,8 @@
       skipExistingChk,
       autoContinueChk,
       enforce3x2Chk,
+      forceLightBgChk,
+      batchSizeSelect,
       presetSelect,
       promptBox,
       startBtn,
@@ -1220,8 +1382,10 @@
 
     STATE.ui.namingInput.value = settings.namingTemplate || '{name}-{i}';
     STATE.ui.skipExistingChk.checked = settings.skipExisting !== false;
-    STATE.ui.autoContinueChk.checked = settings.autoContinueIndex !== false;
+    STATE.ui.autoContinueChk.checked = settings.autoContinueIndex === true;
     STATE.ui.enforce3x2Chk.checked = settings.enforce3x2 === true;
+    STATE.ui.forceLightBgChk.checked = settings.forceLightBg !== false;
+    STATE.ui.batchSizeSelect.value = String(settings.batchSize || 3);
 
     renderPresetSelect();
     if (settings.promptText) {
@@ -1281,6 +1445,8 @@
     STATE.ui.skipExistingChk.onchange = () => saveSettings({ skipExisting: STATE.ui.skipExistingChk.checked });
     STATE.ui.autoContinueChk.onchange = () => saveSettings({ autoContinueIndex: STATE.ui.autoContinueChk.checked });
     STATE.ui.enforce3x2Chk.onchange = () => saveSettings({ enforce3x2: STATE.ui.enforce3x2Chk.checked });
+    STATE.ui.forceLightBgChk.onchange = () => saveSettings({ forceLightBg: STATE.ui.forceLightBgChk.checked });
+    STATE.ui.batchSizeSelect.onchange = () => saveSettings({ batchSize: Number(STATE.ui.batchSizeSelect.value) || 3 });
 
     STATE.ui.presetSelect.onchange = () => {
       STATE.activePresetId = STATE.ui.presetSelect.value;
